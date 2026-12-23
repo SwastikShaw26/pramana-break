@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Secrets and keys
+.env
+*.pem
+*.key
+
+# Caches and local state
+.llm_cache/
+*.db
+.streamlit/
+
+# Security scan artifacts
+*.sarif
+codeql_db/
+
+# Generated bundles (keep the directory itself)
+bundles/*.json
+!bundles/.gitkeep
