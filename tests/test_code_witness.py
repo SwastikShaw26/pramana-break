@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import ast
 import json
+import os
 import subprocess
+import sys
 from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,7 +18,7 @@ import pytest
 
 from kernel import runner
 from kernel.schema import Verdict
-from kernel.signer import generate_keypair, verify_bundle
+from kernel.signer import generate_keypair, private_key_to_pem, verify_bundle
 from modules import code_witness as cw
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -434,6 +436,35 @@ def test_pbt_parses_hypothesis_shrunk_counterexample() -> None:
     assert "docker run" in evidence.repro_command
     assert "pramana-sandbox:latest" in evidence.repro_command
     assert "pytest /work/test_target.py -q" in evidence.repro_command
+
+
+def test_pbt_parses_failing_test_case_counterexample() -> None:
+    output = (
+        "E       assert 0 == 1\n"
+        "E       Failing test case: test_gst_inclusive_tax(\n"
+        "E           total_paise=61,\n"
+        "E           rate_bps=83,\n"
+        "E       )\n"
+        "test_target.py:12: AssertionError\n"
+    )
+
+    def fake_runner(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(
+            list(args), 1, stdout=output, stderr=""
+        )
+
+    evidence = cw.check_docker_pbt(
+        "def gst_inclusive_tax(total_paise, rate_bps):\n    return 0\n",
+        "def test_gst_inclusive_tax():\n    assert False\n",
+        runner=fake_runner,
+    )
+    assert evidence is not None
+    assert evidence.payload["counterexample"] is not None
+    assert "Failing test case: test_gst_inclusive_tax(" in evidence.payload["counterexample"]
+    assert "total_paise=61" in evidence.payload["counterexample"]
+    assert evidence.payload["failure_summary"] == "assert 0 == 1"
 
 
 def test_pbt_parses_runtime_traceback_without_falsifying_example() -> None:
@@ -1075,3 +1106,62 @@ def test_end_to_end_slopsquatting_bundle_is_signed_and_verifiable(tmp_path: Path
 def test_module_satisfies_witness_module_protocol() -> None:
     assert cw.name == "code_witness"
     assert isinstance(cw, runner.WitnessModule)
+
+
+def test_cli_dry_run_writes_signed_verified_bundles(tmp_path: Path) -> None:
+    private_key, public_key = generate_keypair()
+    key_path = tmp_path / "signing-key.pem"
+    key_path.write_bytes(private_key_to_pem(private_key))
+    output_dir = tmp_path / "bundles"
+    env = os.environ.copy()
+    env["PRAMANA_SIGNING_PRIVATE_KEY_PATH"] = str(key_path)
+    env["PRAMANA_HMAC_SALT"] = "cli-dry-run-test-salt"
+    env["PRAMANA_ENABLE_CACHE"] = "false"
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            str(REPO_ROOT / "scripts" / "run_code_audit.py"),
+            "--dry-run",
+            "--limit",
+            "3",
+            "--output-dir",
+            str(output_dir),
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=False,
+        timeout=60,
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    bundle_paths = sorted(output_dir.glob("*.json"))
+    assert len(bundle_paths) == 3
+    bundles = [runner.load_bundle(path) for path in bundle_paths]
+    assert [bundle.task_id for bundle in bundles] == ["CODE-001", "CODE-002", "CODE-003"]
+    for bundle in bundles:
+        assert len(bundle.trials) == 3
+        assert all(trial.verdict is Verdict.FALSIFIED for trial in bundle.trials)
+        assert all(
+            trial.witness is not None
+            and trial.witness.witness_type == "SLOPSQUATTING_PACKAGE"
+            for trial in bundle.trials
+        )
+        assert bundle.fail_at_k == 1.0
+        assert bundle.signature_hex is not None
+        assert verify_bundle(bundle, public_key)
+
+    for column in (
+        "task_id",
+        "verdict",
+        "witness_type",
+        "fail_at_k",
+        "calibration_score",
+        "signature_valid",
+    ):
+        assert column in result.stdout
+    assert "SLOPSQUATTING_PACKAGE" in result.stdout
+    assert "True" in result.stdout

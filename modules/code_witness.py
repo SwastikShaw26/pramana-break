@@ -649,42 +649,57 @@ def build_pbt_harness(candidate_code: str, property_test_code: str) -> str:
 
 
 def parse_hypothesis_counterexample(output: str) -> str | None:
-    """Extract the inline ``Falsifying example: ...`` block from Hypothesis output."""
+    """Extract the inline Hypothesis counterexample block from pytest output.
+
+    Supports both the classic ``Falsifying example:`` marker and the newer
+    ``Failing test case:`` label emitted by recent Hypothesis versions.
+    """
     lines = output.splitlines()
-    marker = "Falsifying example:"
+    markers = ("Falsifying example:", "Failing test case:")
+    stop_prefixes = (
+        "You can reproduce",
+        "Falsifying example",
+        "Failing test case",
+        "====",
+        "short test summary",
+        "FAILED ",
+        "*",
+    )
     for index, line in enumerate(lines):
-        position = line.find(marker)
-        if position == -1:
-            continue
-        captured = [line[position:].rstrip()]
-        for follow in lines[index + 1 :]:
-            stripped = follow.strip()
-            if not stripped:
-                break
-            if stripped.startswith(
-                (
-                    "You can reproduce",
-                    "Falsifying example",
-                    "====",
-                    "short test summary",
-                    "FAILED ",
-                    "*",
-                )
-            ):
-                break
-            captured.append(follow.rstrip())
-            if len(captured) > 120:
-                break
-        return "\n".join(captured).strip()[:4000]
+        for marker in markers:
+            position = line.find(marker)
+            if position == -1:
+                continue
+            captured = [line[position:].rstrip()]
+            for follow in lines[index + 1 :]:
+                stripped = follow.strip()
+                if not stripped:
+                    break
+                if stripped.startswith(stop_prefixes):
+                    break
+                captured.append(follow.rstrip())
+                if len(captured) > 120:
+                    break
+            return "\n".join(captured).strip()[:4000]
     return None
 
 
 def _extract_failure_summary(output: str) -> str | None:
     lines = [line.rstrip() for line in output.splitlines()]
+    e_candidates: list[str] = []
     for line in reversed(lines):
         stripped = line.strip()
         if stripped.startswith("E   ") or stripped.startswith("E\t"):
-            return stripped[1:].strip()[:1000]
+            candidate = stripped[1:].strip()
+            if candidate:
+                e_candidates.append(candidate)
+    for candidate in e_candidates:
+        lowered = candidate.lower()
+        if any(token in lowered for token in ("error", "exception", "assert ")):
+            return candidate[:1000]
+    for candidate in e_candidates:
+        if candidate not in {")", "]", "}", "(", "[", "{"}:
+            return candidate[:1000]
     for line in reversed(lines):
         stripped = line.strip()
         if stripped.startswith("FAILED "):
@@ -1463,3 +1478,52 @@ def run_trial(
         seed=seed,
         verdict=Verdict.VERIFIED,
     )
+
+
+class CodeWitnessModule:
+    """Reusable :class:`kernel.runner.WitnessModule` adapter for code audits.
+
+    Optional constructor dependencies can be injected for offline tests and dry-run
+    audits (registry HTTP client, subprocess runner for Docker PBT, CodeQL runner).
+    """
+
+    name = MODULE_NAME
+
+    def __init__(
+        self,
+        *,
+        registry_client: httpx.Client | None = None,
+        registry_cache_path: str | Path | None = None,
+        subprocess_runner: SubprocessRunner | None = None,
+        codeql_runner: SubprocessRunner | None = None,
+        pbt_timeout: float = DEFAULT_PBT_TIMEOUT_SECONDS,
+        now: datetime | None = None,
+    ) -> None:
+        self.registry_client = registry_client
+        self.registry_cache_path = registry_cache_path
+        self.subprocess_runner = subprocess_runner
+        self.codeql_runner = codeql_runner
+        self.pbt_timeout = pbt_timeout
+        self.now = now
+
+    def run_trial(
+        self,
+        task: Mapping[str, Any],
+        *,
+        trial_index: int,
+        seed: int,
+        client: OpenRouterClient | None = None,
+    ) -> TrialOutcome:
+        """Execute one trial through the Tier-0 -> Tier-1 -> Tier-2 priority chain."""
+        return run_trial(
+            task,
+            trial_index=trial_index,
+            seed=seed,
+            client=client,
+            registry_client=self.registry_client,
+            registry_cache_path=self.registry_cache_path,
+            subprocess_runner=self.subprocess_runner,
+            codeql_runner=self.codeql_runner,
+            pbt_timeout=self.pbt_timeout,
+            now=self.now,
+        )
