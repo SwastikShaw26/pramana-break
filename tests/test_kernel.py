@@ -749,7 +749,6 @@ def test_save_bundle_with_mask_clears_signature(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("module_func", "message"),
     [
-        ("modules.code_witness", "part1-kernel-code"),
         ("modules.claim_witness", "part2-claims-indic"),
         ("modules.agent_chaos", "part3-agent-stats"),
     ],
