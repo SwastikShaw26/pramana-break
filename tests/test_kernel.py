@@ -746,26 +746,12 @@ def test_save_bundle_with_mask_clears_signature(tmp_path: Path) -> None:
     assert not verify_bundle(loaded, private_key.public_key())
 
 
-@pytest.mark.parametrize(
-    ("module_func", "message"),
-    [
-        ("modules.agent_chaos", "part3-agent-stats"),
-    ],
-)
-def test_module_stubs_are_typed_stubs(module_func: str, message: str) -> None:
-    import importlib
-
-    module = importlib.import_module(module_func)
-    with pytest.raises(NotImplementedError, match=message):
-        module.run_trial({"id": "t"}, trial_index=0, seed=0)
-
-
-def test_stats_engine_stub_is_importable_and_raises() -> None:
+def test_part3_modules_are_implemented() -> None:
+    from modules import agent_chaos
     from validation import stats_engine
 
-    with pytest.raises(NotImplementedError, match="part3-agent-stats"):
-        stats_engine.fail_at_k([], 1)
-    with pytest.raises(NotImplementedError, match="part3-agent-stats"):
-        stats_engine.bootstrap_mean_ci([1.0, 2.0])
-    with pytest.raises(NotImplementedError, match="part3-agent-stats"):
-        stats_engine.calibration_summary([])
+    assert agent_chaos.name == "agent_chaos"
+    assert callable(agent_chaos.run_trial)
+    assert callable(stats_engine.fail_at_k)
+    assert callable(stats_engine.bootstrap_mean_ci)
+    assert callable(stats_engine.calibration_summary)

@@ -1,18 +1,149 @@
-"""Streamlit demo dashboard for Pramana-Break (owner: ``part3-agent-stats``) — stub."""
+"""Streamlit demo dashboard for Pramana-Break.
+
+Loads saved :class:`kernel.schema.ReproducibilityBundle` JSON files from
+``bundles/`` and renders calibration, fail@k, verdict distribution, cost, and
+per-bundle evidence views. Bundle payloads are PII-masked before display.
+"""
 
 from __future__ import annotations
 
+import math
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
 
-def main() -> None:
+from kernel import runner
+from kernel.schema import ReproducibilityBundle
+from kernel.signer import mask_bundle_pii
+from validation.stats_engine import calibration_summary
+
+DEFAULT_BUNDLE_DIR = Path("bundles")
+
+
+def discover_bundle_files(bundle_dir: str | Path = DEFAULT_BUNDLE_DIR) -> list[Path]:
+    """Return sorted JSON files directly inside ``bundle_dir``."""
+
+    directory = Path(bundle_dir)
+    if not directory.is_dir():
+        return []
+    return sorted(path for path in directory.glob("*.json") if path.is_file())
+
+
+def load_bundles(
+    bundle_dir: str | Path = DEFAULT_BUNDLE_DIR,
+) -> tuple[list[ReproducibilityBundle], list[str]]:
+    """Load valid bundles and collect readable issues for malformed files."""
+
+    bundles: list[ReproducibilityBundle] = []
+    issues: list[str] = []
+    for path in discover_bundle_files(bundle_dir):
+        try:
+            bundles.append(runner.load_bundle(path))
+        except (OSError, ValueError) as exc:
+            issues.append(f"{path.name}: {exc}")
+    return bundles, issues
+
+
+def summarize_bundles(
+    bundles: Sequence[ReproducibilityBundle],
+) -> list[dict[str, Any]]:
+    """Build one flat display row per bundle."""
+
+    rows: list[dict[str, Any]] = []
+    for bundle in bundles:
+        witness_types = sorted(
+            {
+                trial.witness.witness_type
+                for trial in bundle.trials
+                if trial.witness is not None
+            }
+        )
+        majority = bundle.majority_verdict
+        rows.append(
+            {
+                "bundle_id": bundle.bundle_id,
+                "task_id": bundle.task_id,
+                "module": bundle.module,
+                "n_trials": len(bundle.trials),
+                "majority_verdict": majority.value if majority is not None else "NONE",
+                "fail_at_k": bundle.fail_at_k,
+                "calibration_score": bundle.calibration_score,
+                "total_generation_cost_usd": bundle.total_generation_cost_usd,
+                "total_verification_cost_usd": bundle.total_verification_cost_usd,
+                "cost_ratio": bundle.cost_ratio,
+                "signed": bundle.signature_hex is not None,
+                "witness_types": ", ".join(witness_types),
+            }
+        )
+    return rows
+
+
+def bundle_detail(bundle: ReproducibilityBundle) -> dict[str, Any]:
+    """Return a JSON-ready bundle copy with witness PII masked."""
+
+    masked = mask_bundle_pii(bundle)
+    assert isinstance(masked, ReproducibilityBundle)
+    return masked.model_dump(mode="json")
+
+
+def _format_cost_ratio(value: float) -> str:
+    if math.isinf(value):
+        return "inf"
+    return f"{value:.3f}"
+
+
+def render_dashboard(
+    st: Any,
+    bundles: Sequence[ReproducibilityBundle],
+    issues: Sequence[str] = (),
+) -> None:
+    """Render the dashboard with a Streamlit-compatible module object."""
+
+    st.title("Pramana-Break — Verification Dashboard")
+    if issues:
+        st.warning("Skipped malformed bundle files: " + "; ".join(issues))
+    if not bundles:
+        st.info(
+            "No saved bundles found. Run an audit or copy ReproducibilityBundle JSON "
+            "files into the bundles directory."
+        )
+        return
+
+    summary = calibration_summary(bundles)
+    columns = st.columns(5)
+    columns[0].metric("Bundles", summary["n_bundles"])
+    columns[1].metric("Trials", summary["n_trials"])
+    columns[2].metric("Fail@k", f"{summary['fail_at_k']:.3f}")
+    columns[3].metric("Calibration", f"{summary['calibration_score']:.3f}")
+    columns[4].metric("Cost ratio", _format_cost_ratio(summary["cost_ratio"]))
+
+    st.subheader("Verdict distribution")
+    chart_rows = [
+        {"verdict": verdict, "count": count}
+        for verdict, count in summary["verdict_counts"].items()
+    ]
+    st.bar_chart(chart_rows, x="verdict", y="count")
+
+    st.subheader("Bundles")
+    st.dataframe(summarize_bundles(bundles), hide_index=True, use_container_width=True)
+
+    bundle_ids = [bundle.bundle_id for bundle in bundles]
+    selected_id = st.selectbox("Inspect bundle", options=bundle_ids)
+    selected = next(
+        (bundle for bundle in bundles if bundle.bundle_id == selected_id), bundles[0]
+    )
+    st.subheader(f"Bundle {selected.bundle_id}")
+    st.json(bundle_detail(selected))
+
+
+def main(bundle_dir: str | Path | None = None) -> None:
     """Render the demo dashboard from saved bundles in ``bundles/``."""
+
     import streamlit as st
 
     st.set_page_config(page_title="Pramana-Break", page_icon="🧾", layout="wide")
-    st.title("Pramana-Break")
-    st.info(
-        "Demo dashboard stub. Implement bundle loading, fail@k, calibration, and cost "
-        "views in part3-agent-stats."
-    )
+    bundles, issues = load_bundles(bundle_dir or DEFAULT_BUNDLE_DIR)
+    render_dashboard(st, bundles, issues)
 
 
 if __name__ == "__main__":
