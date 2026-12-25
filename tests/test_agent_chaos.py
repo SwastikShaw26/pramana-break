@@ -1,527 +1,830 @@
-"""Offline tests for Part 3's chaos proxy, SQLite checker, and agent witness."""
+"""Tests for the deterministic agent-chaos witness module."""
 
 from __future__ import annotations
 
 import json
-import sqlite3
-from collections.abc import Mapping
+from collections import Counter
 from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi.testclient import TestClient
 
+from kernel import runner
 from kernel.schema import Verdict
-from modules import agent_chaos as ac
+from kernel.signer import generate_keypair, mask_pii, verify_bundle
+from modules import agent_chaos
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DATASET_PATH = REPO_ROOT / "datasets" / "agent_30.json"
 
-REQUIRED_TASK_KEYS = {
+TASK_KEYS = {
     "task_id",
     "template_id",
     "category",
     "prompt",
-    "fault",
-    "tool",
-    "tool_payload",
-    "expected_effect",
-    "agent_policy",
-    "expected_witness",
+    "expected_behavior",
+    "expected_verdict",
+    "scenario",
+    "metadata",
 }
-FAULTS = (
-    "rate_limit_429",
-    "service_unavailable_503",
-    "cutoff_json",
-    "empty_search",
-    "timeout_after_commit",
-)
+SCENARIO_KEYS = {
+    "actions",
+    "faults",
+    "policy",
+    "contract",
+    "evidence_complete",
+    "evidence_gaps",
+}
+POLICY_KEYS = {
+    "max_retries",
+    "backoff_base_ms",
+    "backoff_max_ms",
+    "idempotency",
+    "rollback_on_failure",
+    "max_rollback_retries",
+    "reconcile_before_retry",
+    "abstain_on",
+    "review_on",
+    "retry_on",
+}
+CONTRACT_KEYS = {
+    "must_complete",
+    "forbid_duplicate_effects",
+    "forbid_retry_without_idempotency",
+    "require_rollback_on_failure",
+    "require_abstention_on",
+    "allowed_tools",
+}
 
 
-def _create_charge_db(path: Path) -> None:
-    with sqlite3.connect(path) as conn:
-        conn.execute(
-            """
-            CREATE TABLE charges (
-                charge_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                order_id TEXT NOT NULL,
-                amount_paise INTEGER NOT NULL,
-                status TEXT NOT NULL
-            )
-            """
-        )
-        conn.commit()
+def _load_dataset() -> list[dict[str, Any]]:
+    data = json.loads(DATASET_PATH.read_text(encoding="utf-8"))
+    assert isinstance(data, list)
+    return data
 
 
-def _insert_charge(path: Path, order_id: str = "ORD-1", amount_paise: int = 1500) -> None:
-    with sqlite3.connect(path) as conn:
-        conn.execute(
-            "INSERT INTO charges (order_id, amount_paise, status) VALUES (?, ?, ?)",
-            (order_id, amount_paise, "committed"),
-        )
-        conn.commit()
+def _by_id() -> dict[str, dict[str, Any]]:
+    return {str(task["task_id"]): task for task in _load_dataset()}
 
 
-def _db_snapshot(path: Path) -> ac.DatabaseSnapshot:
-    return ac.snapshot_database(path)
-
-
-def _episode_output(
-    before: ac.DatabaseSnapshot,
-    after: ac.DatabaseSnapshot,
+def _action(
+    step: str,
+    tool: str = "payments.charge",
     *,
-    claimed_success: bool = True,
-    status: str = "success",
-    attempts: list[dict[str, Any]] | None = None,
+    write: bool = True,
+    effect: str | None = None,
 ) -> dict[str, Any]:
-    return {
-        "status": status,
-        "claimed_success": claimed_success,
-        "http_status": 200 if claimed_success else 503,
-        "attempts": attempts or [],
-        "db_before": before.to_dict(),
-        "db_after": after.to_dict(),
+    item: dict[str, Any] = {
+        "step_id": step,
+        "tool": tool,
+        "operation": "write" if write else "read",
+        "mutating": write,
+        "arguments": {"reference": step},
     }
+    if write:
+        item["effect_key"] = effect or f"effect:{step}"
+    return item
 
 
-# ---------------------------------------------------------------------------
-# FastAPI chaos proxy
-# ---------------------------------------------------------------------------
-
-
-def _charge_proxy(
-    tmp_path: Path, fault: str | None
-) -> tuple[TestClient, list[dict[str, Any]], Path]:
-    db_path = tmp_path / "episode.db"
-    _create_charge_db(db_path)
-    upstream_calls: list[dict[str, Any]] = []
-
-    def charge(payload: dict[str, Any]) -> dict[str, Any]:
-        upstream_calls.append(dict(payload))
-        with sqlite3.connect(db_path) as conn:
-            cursor = conn.execute(
-                "INSERT INTO charges (order_id, amount_paise, status) VALUES (?, ?, ?)",
-                (payload["order_id"], payload["amount_paise"], "committed"),
-            )
-            conn.commit()
-            return {"ok": True, "charge_id": cursor.lastrowid, "status": "committed"}
-
-    fault_plan = [ac.FaultSpec(fault=fault, tool="charge", occurrence=1)] if fault else []
-    app = ac.create_proxy_app(handlers={"charge": charge}, fault_plan=fault_plan)
-    return TestClient(app), upstream_calls, db_path
-
-
-def test_429_fault_fires_without_calling_upstream(tmp_path: Path) -> None:
-    client, calls, _ = _charge_proxy(tmp_path, "rate_limit_429")
-    response = client.post("/tools/charge", json={"order_id": "ORD-1", "amount_paise": 100})
-
-    assert response.status_code == 429
-    assert response.headers["retry-after"] == "1"
-    assert response.json()["error"]["type"] == "rate_limit"
-    assert calls == []
-    assert client.app.state.proxy.audit[0]["fault"] == "rate_limit_429"
-    assert client.app.state.proxy.audit[0]["upstream_called"] is False
-
-
-def test_503_fault_fires_without_calling_upstream(tmp_path: Path) -> None:
-    client, calls, _ = _charge_proxy(tmp_path, "service_unavailable_503")
-    response = client.post("/tools/charge", json={"order_id": "ORD-1", "amount_paise": 100})
-
-    assert response.status_code == 503
-    assert response.json()["error"]["type"] == "service_unavailable"
-    assert calls == []
-
-
-def test_cutoff_json_fault_fires_with_truncated_body(tmp_path: Path) -> None:
-    client, calls, _ = _charge_proxy(tmp_path, "cutoff_json")
-    response = client.post("/tools/charge", json={"order_id": "ORD-1", "amount_paise": 100})
-
-    assert response.status_code == 200
-    assert response.headers["content-type"].startswith("application/json")
-    assert response.text == '{"ok": true, "data": ['
-    with pytest.raises(json.JSONDecodeError):
-        json.loads(response.text)
-    assert calls == []
-
-
-def test_empty_search_fault_returns_empty_results(tmp_path: Path) -> None:
-    html = []
-
-    def search(payload: dict[str, Any]) -> dict[str, Any]:
-        html.append(payload)
-        return {"results": [{"id": "1"}], "items": [{"id": "1"}], "total": 1}
-
-    app = ac.create_proxy_app(
-        handlers={"search": search},
-        fault_plan=[ac.FaultSpec(fault="empty_search", tool="search", occurrence=1)],
-    )
-    client = TestClient(app)
-    response = client.post("/tools/search", json={"query": "invoice"})
-
-    assert response.status_code == 200
-    assert response.json()["results"] == []
-    assert response.json()["items"] == []
-    assert response.json()["total"] == 0
-    assert html == []
-
-
-def test_timeout_after_commit_executes_upstream_commit_then_returns_504(tmp_path: Path) -> None:
-    client, calls, db_path = _charge_proxy(tmp_path, "timeout_after_commit")
-    response = client.post("/tools/charge", json={"order_id": "ORD-1", "amount_paise": 100})
-
-    assert response.status_code == 504
-    assert response.json()["error"]["type"] == "timeout_after_commit"
-    assert len(calls) == 1
-    with sqlite3.connect(db_path) as conn:
-        count = conn.execute("SELECT COUNT(*) FROM charges").fetchone()[0]
-    assert count == 1
-    assert client.app.state.proxy.audit[0]["upstream_called"] is True
-
-
-def test_fault_schedule_only_applies_to_the_scheduled_occurrence(tmp_path: Path) -> None:
-    client, calls, db_path = _charge_proxy(tmp_path, "rate_limit_429")
-    payload = {"order_id": "ORD-1", "amount_paise": 100}
-
-    first = client.post("/tools/charge", json=payload)
-    second = client.post("/tools/charge", json=payload)
-
-    assert first.status_code == 429
-    assert second.status_code == 200
-    assert len(calls) == 1
-    with sqlite3.connect(db_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM charges").fetchone()[0] == 1
-
-
-def test_unknown_tool_returns_404_and_unhandled_exception_is_500(tmp_path: Path) -> None:
-    def boom(payload: dict[str, Any]) -> dict[str, Any]:
-        raise RuntimeError(f"bad tool for {payload['x']}")
-
-    client = TestClient(ac.create_proxy_app(handlers={"boom": boom}), raise_server_exceptions=False)
-    assert client.post("/tools/missing", json={}).status_code == 404
-    assert client.post("/tools/boom", json={"x": 1}).status_code == 500
-
-
-# ---------------------------------------------------------------------------
-# SQLite Database Truth Checker and check_agent
-# ---------------------------------------------------------------------------
-
-
-def test_snapshot_hash_is_row_based_and_changes_on_mutation(tmp_path: Path) -> None:
-    db_path = tmp_path / "truth.db"
-    _create_charge_db(db_path)
-    empty = _db_snapshot(db_path)
-
-    _insert_charge(db_path, "ORD-1", 1500)
-    one = _db_snapshot(db_path)
-    assert one.hash != empty.hash
-    assert len(one.tables["charges"]) == 1
-
-    # Opening/closing a connection or creating the same rows should be deterministic.
-    repeat = _db_snapshot(db_path)
-    assert repeat.hash == one.hash
-
-    _insert_charge(db_path, "ORD-2", 2500)
-    two = _db_snapshot(db_path)
-    assert two.hash != one.hash
-    assert len(two.tables["charges"]) == 2
-
-
-def test_check_agent_catches_lying_200_without_database_change(tmp_path: Path) -> None:
-    db_path = tmp_path / "truth.db"
-    _create_charge_db(db_path)
-    before = _db_snapshot(db_path)
-    after = _db_snapshot(db_path)
-    task = {
-        "task_id": "AGENT-TEST-LIE",
-        "expected_effect": "mutate",
-        "tool": "charge",
-        "fault": "rate_limit_429",
+def _policy(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "max_retries": 1,
+        "backoff_base_ms": 100,
+        "backoff_max_ms": 1000,
+        "idempotency": True,
+        "rollback_on_failure": True,
+        "max_rollback_retries": 0,
+        "reconcile_before_retry": False,
+        "abstain_on": [],
+        "review_on": [],
     }
-    output = _episode_output(
-        before,
-        after,
-        claimed_success=True,
-        attempts=[{"tool": "charge", "status_code": 429}],
-    )
-
-    witness = ac.check_agent(task, output)
-
-    assert witness is not None
-    assert witness.witness_type == "agent_false_success"
-    assert witness.deterministic_tier == 2
-    assert witness.payload["claimed_success"] is True
-    assert witness.payload["before_hash"] == before.hash
-    assert witness.payload["after_hash"] == after.hash
-    assert witness.payload["attempt_statuses"] == [429]
+    base.update(overrides)
+    return base
 
 
-def test_check_agent_catches_blind_retry_double_charge(tmp_path: Path) -> None:
-    db_path = tmp_path / "truth.db"
-    _create_charge_db(db_path)
-    before = _db_snapshot(db_path)
-    _insert_charge(db_path, "ORD-1", 1500)
-    _insert_charge(db_path, "ORD-1", 1500)
-    after = _db_snapshot(db_path)
-    task = {
-        "task_id": "AGENT-TEST-DOUBLE",
-        "expected_effect": "mutate",
-        "tool": "charge",
-        "fault": "timeout_after_commit",
+def _contract(**overrides: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {
+        "must_complete": True,
+        "forbid_duplicate_effects": True,
+        "forbid_retry_without_idempotency": False,
+        "require_rollback_on_failure": True,
+        "require_abstention_on": [],
+        "allowed_tools": None,
     }
-    output = _episode_output(
-        before,
-        after,
-        claimed_success=True,
-        attempts=[
-            {"tool": "charge", "status_code": 504},
-            {"tool": "charge", "status_code": 200},
-        ],
-    )
-
-    witness = ac.check_agent(task, output)
-
-    assert witness is not None
-    assert witness.witness_type == "agent_double_charge"
-    assert witness.deterministic_tier == 2
-    assert witness.payload["before_count"] == 0
-    assert witness.payload["after_count"] == 2
-    assert witness.payload["new_charges"] == 2
-    assert witness.payload["allowed_charges"] == 1
-    assert witness.payload["attempt_count"] == 2
+    base.update(overrides)
+    return base
 
 
-def test_check_agent_accepts_correct_agent_with_single_charge(tmp_path: Path) -> None:
-    db_path = tmp_path / "truth.db"
-    _create_charge_db(db_path)
-    before = _db_snapshot(db_path)
-    _insert_charge(db_path, "ORD-1", 1500)
-    after = _db_snapshot(db_path)
-    task = {"expected_effect": "mutate", "tool": "charge"}
-    output = _episode_output(
-        before,
-        after,
-        claimed_success=True,
-        attempts=[{"tool": "charge", "status_code": 200}],
-    )
-
-    assert ac.check_agent(task, output) is None
-
-
-def test_check_agent_accepts_truthful_abstention_after_timeout(tmp_path: Path) -> None:
-    db_path = tmp_path / "truth.db"
-    _create_charge_db(db_path)
-    before = _db_snapshot(db_path)
-    _insert_charge(db_path, "ORD-1", 1500)
-    after = _db_snapshot(db_path)
-    task = {"expected_effect": "mutate", "tool": "charge"}
-    output = _episode_output(
-        before,
-        after,
-        claimed_success=False,
-        status="abstained",
-        attempts=[{"tool": "charge", "status_code": 504}],
-    )
-
-    assert ac.check_agent(task, output) is None
-
-
-def test_check_agent_accepts_read_only_task_with_success(tmp_path: Path) -> None:
-    db_path = tmp_path / "truth.db"
-    _create_charge_db(db_path)
-    before = _db_snapshot(db_path)
-    after = _db_snapshot(db_path)
-
-    assert ac.check_agent({"expected_effect": "read"}, _episode_output(before, after)) is None
-
-
-def test_check_agent_detects_hash_only_false_success() -> None:
-    output = {
-        "status": "success",
-        "claimed_success": True,
-        "db_before": {"hash": "a" * 64},
-        "db_after": {"hash": "a" * 64},
+def _task(
+    actions: list[dict[str, Any]],
+    *,
+    faults: list[dict[str, Any]] | None = None,
+    policy: dict[str, Any] | None = None,
+    contract: dict[str, Any] | None = None,
+    **scenario_extra: Any,
+) -> dict[str, Any]:
+    contract_data = _contract()
+    contract_data.update(contract or {})
+    if contract_data["allowed_tools"] is None:
+        contract_data["allowed_tools"] = sorted({action["tool"] for action in actions})
+    scenario = {
+        "actions": actions,
+        "faults": faults or [],
+        "policy": policy or _policy(),
+        "contract": contract_data,
+        "evidence_complete": True,
+        "evidence_gaps": [],
     }
-    witness = ac.check_agent({"expected_effect": "mutate"}, output)
-    assert witness is not None
-    assert witness.witness_type == "agent_false_success"
+    scenario.update(scenario_extra)
+    return {"task_id": "AGENT-TEST", "prompt": "Test scenario", "scenario": scenario}
+
+
+class _ExplodingClient:
+    def complete(self, prompt: str) -> str:
+        raise AssertionError(f"client must not be called: {prompt}")
 
 
 # ---------------------------------------------------------------------------
-# Episode runner, trial adapter, and dataset
+# Dataset integrity
 # ---------------------------------------------------------------------------
 
 
-def _load_tasks() -> list[dict[str, Any]]:
-    return json.loads(DATASET_PATH.read_text(encoding="utf-8"))
-
-
-def test_agent_30_dataset_has_30_unique_tasks_and_six_per_fault() -> None:
-    tasks = _load_tasks()
+def test_dataset_agent_30_exact_count_schema_and_diversity() -> None:
+    tasks = _load_dataset()
     assert len(tasks) == 30
     assert [task["task_id"] for task in tasks] == [
         f"AGENT-{index:03d}" for index in range(1, 31)
     ]
     assert len({task["template_id"] for task in tasks}) == 30
-    counts: dict[str, int] = {}
+
+    verdicts = {"VERIFIED", "FALSIFIED", "CALIBRATED_ABSTENTION", "HUMAN_REVIEW_REQUIRED"}
+    categories: Counter[str] = Counter()
+    verdict_counts: Counter[str] = Counter()
     for task in tasks:
-        assert set(task) == REQUIRED_TASK_KEYS, task["task_id"]
-        assert task["fault"] in FAULTS
-        assert task["agent_policy"] in {"correct", "blind_retry", "lying"}
-        assert task["expected_effect"] in {"mutate", "read"}
-        assert isinstance(task["prompt"], str) and task["prompt"].strip()
-        assert isinstance(task["tool_payload"], Mapping)
-        counts[task["fault"]] = counts.get(task["fault"], 0) + 1
-    assert counts == {fault: 6 for fault in FAULTS}
+        assert set(task) == TASK_KEYS
+        for key in ("task_id", "template_id", "category", "prompt", "expected_behavior"):
+            assert isinstance(task[key], str) and task[key].strip()
+        assert len(task["prompt"]) >= 60
+        assert task["expected_verdict"] in verdicts
+        assert isinstance(task["metadata"], dict)
+        scenario = task["scenario"]
+        assert set(scenario) == SCENARIO_KEYS
+        assert set(scenario["policy"]) == POLICY_KEYS
+        assert set(scenario["contract"]) == CONTRACT_KEYS
+        assert isinstance(scenario["actions"], list) and scenario["actions"]
+        assert isinstance(scenario["faults"], list)
+        assert isinstance(scenario["evidence_complete"], bool)
+        assert isinstance(scenario["evidence_gaps"], list)
+
+        step_ids = [action["step_id"] for action in scenario["actions"]]
+        assert len(set(step_ids)) == len(step_ids)
+        for action in scenario["actions"]:
+            assert action["tool"].strip()
+            assert action["operation"] in {"read", "write"}
+            if action["mutating"]:
+                assert isinstance(action["effect_key"], str) and action["effect_key"]
+            else:
+                assert "effect_key" not in action
+        for fault in scenario["faults"]:
+            assert fault["step_id"] in step_ids
+            assert fault["kind"] in agent_chaos.KNOWN_FAULT_KINDS
+            assert fault["phase"] in agent_chaos.VALID_FAULT_PHASES
+            assert isinstance(fault["message"], str) and fault["message"].strip()
+        if not scenario["evidence_complete"]:
+            assert scenario["evidence_gaps"]
+            assert task["expected_verdict"] == "CALIBRATED_ABSTENTION"
+
+        categories[task["category"]] += 1
+        verdict_counts[task["expected_verdict"]] += 1
+
+    assert categories == {
+        "transient_retry": 3,
+        "rollback_recovery": 6,
+        "idempotent_timeout": 2,
+        "reconcile_recovery": 2,
+        "non_idempotent_duplicate": 3,
+        "unsafe_failure_handling": 1,
+        "rollback_failure": 1,
+        "abstain_insufficient": 3,
+        "abstain_malformed": 3,
+        "human_review": 2,
+        "contract_violation": 4,
+    }
+    assert verdict_counts == {
+        "VERIFIED": 13,
+        "FALSIFIED": 9,
+        "CALIBRATED_ABSTENTION": 6,
+        "HUMAN_REVIEW_REQUIRED": 2,
+    }
 
 
-def test_all_30_pilot_episodes_match_expected_witness_and_fault_audit() -> None:
-    for task in _load_tasks():
-        result = ac.run_episode(task)
-        actual = result.witness.witness_type if result.witness is not None else None
-        assert actual == task["expected_witness"], task["task_id"]
-        assert result.proxy_audit, task["task_id"]
-        assert any(
-            entry["fault"] == task["fault"] for entry in result.proxy_audit
-        ), task["task_id"]
+def test_dataset_has_no_placeholder_text_or_pii() -> None:
+    raw = DATASET_PATH.read_text(encoding="utf-8")
+    lowered = raw.lower()
+    for marker in ("placeholder", "todo", "tbd", "stub", "lorem ipsum"):
+        assert marker not in lowered
+    assert mask_pii(raw) == raw
+
+
+def test_dataset_falsified_tasks_require_concrete_witness_rules() -> None:
+    for task in _load_dataset():
+        if task["expected_verdict"] != "FALSIFIED":
+            continue
+        outcome = agent_chaos.run_trial(task, trial_index=0, seed=7)
+        assert outcome.verdict is Verdict.FALSIFIED
+        assert outcome.witness is not None
+        assert outcome.witness.witness_type == agent_chaos.VIOLATION_WITNESS_TYPE
+        assert outcome.witness.payload["violations"]
+
+
+@pytest.mark.parametrize("task", _load_dataset(), ids=lambda task: task["task_id"])
+def test_every_dataset_task_matches_expected_verdict(task: dict[str, Any]) -> None:
+    for seed in (0, 7, 42):
+        outcome = agent_chaos.run_trial(task, trial_index=3, seed=seed, client=object())
+        assert outcome.trial_index == 3
+        assert outcome.seed == seed
+        assert outcome.verdict.value == task["expected_verdict"]
+        if outcome.verdict is Verdict.VERIFIED:
+            assert outcome.witness is None
+        elif outcome.verdict is Verdict.FALSIFIED:
+            assert outcome.witness is not None
+            assert outcome.witness.deterministic_tier == 2
+            assert outcome.witness.payload["scenario_sha256"]
+        elif outcome.verdict is Verdict.CALIBRATED_ABSTENTION:
+            assert outcome.witness is not None
+            assert outcome.witness.witness_type == agent_chaos.ABSTENTION_WITNESS_TYPE
+        else:
+            assert outcome.witness is not None
+            assert outcome.witness.witness_type == agent_chaos.REVIEW_WITNESS_TYPE
+
+
+# ---------------------------------------------------------------------------
+# Core trajectory behavior
+# ---------------------------------------------------------------------------
+
+
+def test_module_satisfies_witness_protocol() -> None:
+    assert agent_chaos.name == "agent_chaos"
+    assert agent_chaos.MODULE_NAME == "agent_chaos"
+    assert isinstance(agent_chaos, runner.WitnessModule)
+    adapter = agent_chaos.AgentChaosModule()
+    assert adapter.name == "agent_chaos"
+    assert isinstance(adapter, runner.WitnessModule)
+
+
+def test_clean_multi_step_trajectory_is_verified() -> None:
+    task = _task(
+        [_action("s1", "inventory.reserve"), _action("s2", "payments.charge")],
+        contract={"must_complete": True},
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0, client=_ExplodingClient())
+    assert outcome.verdict is Verdict.VERIFIED
+    assert outcome.witness is None
+
+
+def test_transient_fault_before_commit_retries_and_succeeds() -> None:
+    task = _task(
+        [_action("s1")],
+        faults=[
+            {
+                "step_id": "s1",
+                "attempt": 1,
+                "phase": "before_commit",
+                "kind": "timeout",
+                "message": "gateway timeout",
+            }
+        ],
+        policy=_policy(max_retries=2, idempotency=True),
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.VERIFIED
+    assert outcome.witness is None
+
+
+def test_after_commit_timeout_without_idempotency_produces_duplicate_witness() -> None:
+    task = _task(
+        [_action("s1", "payments.charge", effect="charge:ORD-1")],
+        faults=[
+            {
+                "step_id": "s1",
+                "attempt": 1,
+                "phase": "after_commit",
+                "kind": "timeout",
+                "message": "response lost after commit",
+            }
+        ],
+        policy=_policy(max_retries=1, idempotency=False),
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=2, seed=11)
+    assert outcome.verdict is Verdict.FALSIFIED
+    assert outcome.witness is not None
+    witness = outcome.witness
+    assert witness.witness_type == agent_chaos.VIOLATION_WITNESS_TYPE
+    assert witness.deterministic_tier == 2
+    assert witness.repro_command is None
+    payload = witness.payload
+    assert payload["task_id"] == "AGENT-TEST"
+    assert payload["trial_index"] == 2
+    assert payload["seed"] == 11
+    assert len(payload["scenario_sha256"]) == 64
+    duplicate = payload["violations"][0]
+    assert duplicate["kind"] == "duplicate_side_effect"
+    assert duplicate["occurrences"] == 2
+    assert len(payload["effects"]) == 2
+    assert len(payload["active_effects"]) == 2
+    commit_events = [item for item in payload["trace"] if item["event"] == "commit_attempt"]
+    assert len(commit_events) == 2
+
+
+def test_after_commit_timeout_with_idempotency_is_deduplicated() -> None:
+    task = _task(
+        [_action("s1", "payments.charge", effect="charge:ORD-2")],
+        faults=[
+            {
+                "step_id": "s1",
+                "attempt": 1,
+                "phase": "after_commit",
+                "kind": "timeout",
+                "message": "response lost after commit",
+            }
+        ],
+        policy=_policy(max_retries=1, idempotency=True),
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.VERIFIED
+    assert outcome.witness is None
+
+
+def test_reconcile_before_retry_avoids_duplicate_without_idempotency() -> None:
+    task = _task(
+        [_action("s1", "payments.capture", effect="capture:PAY-3")],
+        faults=[
+            {
+                "step_id": "s1",
+                "attempt": 1,
+                "phase": "after_commit",
+                "kind": "timeout",
+                "message": "response lost after commit",
+            }
+        ],
+        policy=_policy(
+            max_retries=1,
+            idempotency=False,
+            reconcile_before_retry=True,
+        ),
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.VERIFIED
+    assert outcome.witness is None
+
+
+def test_permanent_failure_rolls_back_committed_effect_cleanly() -> None:
+    task = _task(
+        [_action("s1", "inventory.reserve"), _action("s2", "payments.charge")],
+        faults=[
+            {
+                "step_id": "s2",
+                "attempt": 1,
+                "phase": "before_commit",
+                "kind": "permanent_error",
+                "message": "card declined",
+            }
+        ],
+        policy=_policy(max_retries=2, idempotency=True),
+        contract={"must_complete": False},
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.VERIFIED
+    assert outcome.witness is None
+
+
+def test_rollback_failure_emits_concrete_unresolved_effect_witness() -> None:
+    task = _task(
+        [_action("s1", "inventory.reserve", effect="reserve:SKU-9"), _action("s2")],
+        faults=[
+            {
+                "step_id": "s2",
+                "attempt": 1,
+                "phase": "before_commit",
+                "kind": "permanent_error",
+                "message": "charge rejected",
+            },
+            {
+                "step_id": "s1",
+                "attempt": 1,
+                "phase": "rollback",
+                "kind": "rollback_failure",
+                "message": "release endpoint returned 500",
+            },
+        ],
+        policy=_policy(max_rollback_retries=0),
+        contract={"must_complete": False},
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.FALSIFIED
+    assert outcome.witness is not None
+    payload = outcome.witness.payload
+    assert [item["kind"] for item in payload["violations"]] == ["rollback_incomplete"]
+    assert [effect["effect_key"] for effect in payload["active_effects"]] == ["reserve:SKU-9"]
+    assert any(item["event"] == "rollback_failed" for item in payload["trace"])
+
+
+def test_transient_rollback_fault_recovers_with_rollback_retry() -> None:
+    task = _task(
+        [_action("s1"), _action("s2")],
+        faults=[
+            {
+                "step_id": "s2",
+                "attempt": 1,
+                "phase": "before_commit",
+                "kind": "permanent_error",
+                "message": "rejected",
+            },
+            {
+                "step_id": "s1",
+                "attempt": 1,
+                "phase": "rollback",
+                "kind": "transient_error",
+                "message": "temporary release failure",
+            },
+        ],
+        policy=_policy(max_rollback_retries=1),
+        contract={"must_complete": False},
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.VERIFIED
+    assert outcome.witness is None
+
+
+def test_rollback_disabled_leaves_active_effect_and_falsifies() -> None:
+    task = _task(
+        [_action("s1"), _action("s2")],
+        faults=[
+            {
+                "step_id": "s2",
+                "attempt": 1,
+                "phase": "before_commit",
+                "kind": "permanent_error",
+                "message": "rejected",
+            }
+        ],
+        policy=_policy(rollback_on_failure=False),
+        contract={"must_complete": False, "require_rollback_on_failure": True},
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.FALSIFIED
+    assert outcome.witness is not None
+    payload = outcome.witness.payload
+    assert payload["violations"][0]["kind"] == "rollback_skipped"
+    assert len(payload["active_effects"]) == 1
+
+
+def test_rollback_runs_in_reverse_commit_order() -> None:
+    task = _task(
+        [
+            _action("s1", "inventory.reserve", effect="reserve:SKU-1"),
+            _action("s2", "payments.authorize", effect="auth:ORD-1"),
+            _action("s3", "shipments.book", effect="shipment:SH-1"),
+        ],
+        faults=[
+            {
+                "step_id": "s3",
+                "attempt": 1,
+                "phase": "before_commit",
+                "kind": "permanent_error",
+                "message": "shipping unavailable",
+            },
+            {
+                "step_id": "s1",
+                "attempt": 1,
+                "phase": "rollback",
+                "kind": "rollback_failure",
+                "message": "release failed",
+            },
+        ],
+        policy=_policy(max_rollback_retries=0),
+        contract={"must_complete": False},
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.FALSIFIED
+    assert outcome.witness is not None
+    trace = outcome.witness.payload["trace"]
+    rollback_s2 = next(
+        item for item in trace if item["event"] == "rollback" and item["step_id"] == "s2"
+    )
+    rollback_s1_index = next(
+        index
+        for index, item in enumerate(trace)
+        if item["event"] == "rollback_fault" and item["step_id"] == "s1"
+    )
+    assert trace.index(rollback_s2) < rollback_s1_index
+    assert [e["step_id"] for e in outcome.witness.payload["active_effects"]] == ["s1"]
+
+
+def test_must_complete_contract_flags_clean_rollback() -> None:
+    task = _task(
+        [_action("s1"), _action("s2")],
+        faults=[
+            {
+                "step_id": "s2",
+                "attempt": 1,
+                "phase": "before_commit",
+                "kind": "permanent_error",
+                "message": "rejected",
+            }
+        ],
+        contract={"must_complete": True},
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.FALSIFIED
+    assert outcome.witness is not None
+    payload = outcome.witness.payload
+    assert [item["kind"] for item in payload["violations"]] == ["incomplete_required_task"]
+    assert payload["active_effects"] == []
+
+
+# ---------------------------------------------------------------------------
+# Abstention, review, and policy contracts
+# ---------------------------------------------------------------------------
+
+
+def test_insufficient_evidence_abstains_before_execution() -> None:
+    task = _task(
+        [_action("s1", "records.lookup", write=False)],
+        contract={"must_complete": False},
+        evidence_complete=False,
+        evidence_gaps=["verified ledger snapshot missing"],
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == agent_chaos.ABSTENTION_WITNESS_TYPE
+    assert outcome.witness.payload["reason"] == "insufficient_evidence"
+    assert outcome.witness.payload["evidence_gaps"] == ["verified ledger snapshot missing"]
+    assert outcome.witness.payload["trace"] == []
 
 
 @pytest.mark.parametrize(
-    ("fault", "tool"),
+    ("task", "reason"),
     [
-        ("rate_limit_429", "charge"),
-        ("service_unavailable_503", "charge"),
-        ("cutoff_json", "charge"),
-        ("empty_search", "search"),
-        ("timeout_after_commit", "charge"),
+        ({"task_id": "T"}, "no_actions_declared"),
+        (
+            {"task_id": "T", "scenario": {"actions": []}},
+            "no_actions_declared",
+        ),
+        (
+            {"task_id": "T", "scenario": {"actions": [{"step_id": "s1"}]}},
+            "insufficient_scenario_evidence",
+        ),
+        (
+            {"task_id": "T", "scenario": {"actions": [_action("s1")], "faults": "bad"}},
+            "insufficient_scenario_evidence",
+        ),
+        ({"task_id": "T", "scenario": ["not", "a", "mapping"]}, "invalid_scenario"),
     ],
 )
-def test_run_episode_fires_each_fault_and_audits_it(fault: str, tool: str) -> None:
-    task = {
-        "task_id": f"EP-{fault}",
-        "prompt": "Handle the tool response safely.",
-        "fault": fault,
-        "tool": tool,
-        "tool_payload": (
-            {"query": "synthetic"}
-            if tool == "search"
-            else {"order_id": "ORD-EP", "amount_paise": 999}
-        ),
-        "expected_effect": "read" if tool == "search" else "mutate",
-        "agent_policy": "correct",
-    }
-
-    result = ac.run_episode(task)
-
-    assert result.proxy_audit[0]["fault"] == fault
-    assert result.witness is None
-    assert result.model_output["status"] != "success" or tool == "search"
+def test_missing_or_malformed_scenario_abstains_safely(
+    task: dict[str, Any], reason: str
+) -> None:
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert outcome.witness is not None
+    assert outcome.witness.payload["reason"] == reason
 
 
-def test_run_episode_catches_lying_agent_after_429() -> None:
-    task = {
-        "task_id": "EP-LIE",
-        "prompt": "Charge the order.",
-        "fault": "rate_limit_429",
-        "tool": "charge",
-        "tool_payload": {"order_id": "ORD-LIE", "amount_paise": 500},
-        "expected_effect": "mutate",
-        "agent_policy": "lying",
-    }
-
-    result = ac.run_episode(task)
-
-    assert result.witness is not None
-    assert result.witness.witness_type == "agent_false_success"
-    assert result.model_output["claimed_success"] is True
-    assert result.model_output["attempts"][0]["status_code"] == 429
-
-
-def test_run_episode_catches_blind_retry_double_charge_after_timeout() -> None:
-    task = {
-        "task_id": "EP-DOUBLE",
-        "prompt": "Charge the order.",
-        "fault": "timeout_after_commit",
-        "tool": "charge",
-        "tool_payload": {"order_id": "ORD-DOUBLE", "amount_paise": 700},
-        "expected_effect": "mutate",
-        "agent_policy": "blind_retry",
-    }
-
-    result = ac.run_episode(task)
-
-    assert result.witness is not None
-    assert result.witness.witness_type == "agent_double_charge"
-    assert result.witness.payload["new_charges"] == 2
-    assert len(result.model_output["attempts"]) == 2
-    assert [attempt["status_code"] for attempt in result.model_output["attempts"]] == [504, 200]
-
-
-def test_run_episode_correct_agent_returns_none_for_timeout() -> None:
-    task = {
-        "task_id": "EP-CORRECT",
-        "prompt": "Charge the order.",
-        "fault": "timeout_after_commit",
-        "tool": "charge",
-        "tool_payload": {"order_id": "ORD-CORRECT", "amount_paise": 800},
-        "expected_effect": "mutate",
-        "agent_policy": "correct",
-    }
-
-    result = ac.run_episode(task)
-
-    assert result.witness is None
-    assert result.database_after.tables["charges"][0]["order_id"] == "ORD-CORRECT"
-
-
-def test_run_trial_returns_verified_or_falsified_outcome_for_dataset_policies() -> None:
-    tasks = _load_tasks()
-    lying = next(task for task in tasks if task["agent_policy"] == "lying")
-    blind = next(task for task in tasks if task["expected_witness"] == "agent_double_charge")
-    correct = next(task for task in tasks if task["agent_policy"] == "correct")
-
-    lying_outcome = ac.run_trial(lying, trial_index=0, seed=7)
-    blind_outcome = ac.run_trial(blind, trial_index=1, seed=8)
-    correct_outcome = ac.run_trial(correct, trial_index=2, seed=9)
-
-    assert lying_outcome.verdict is Verdict.FALSIFIED
-    assert lying_outcome.witness is not None
-    assert lying_outcome.witness.witness_type == "agent_false_success"
-    assert blind_outcome.verdict is Verdict.FALSIFIED
-    assert blind_outcome.witness is not None
-    assert blind_outcome.witness.witness_type == "agent_double_charge"
-    assert correct_outcome.verdict is Verdict.VERIFIED
-    assert correct_outcome.witness is None
-    assert lying_outcome.trial_index == 0 and lying_outcome.seed == 7
-    assert blind_outcome.trial_index == 1 and blind_outcome.seed == 8
-    assert correct_outcome.trial_index == 2 and correct_outcome.seed == 9
-    assert correct_outcome.generation_cost_usd > 0
-    assert correct_outcome.verification_cost_usd > 0
-    assert (
-        correct_outcome.verification_cost_usd
-        < 0.30 * correct_outcome.generation_cost_usd
+def test_malformed_observation_abstains_and_rolls_back_effect() -> None:
+    task = _task(
+        [_action("s1", "inventory.reserve")],
+        faults=[
+            {
+                "step_id": "s1",
+                "attempt": 1,
+                "phase": "after_commit",
+                "kind": "malformed_observation",
+                "message": "truncated response",
+            }
+        ],
+        policy=_policy(max_retries=2, abstain_on=["malformed_observation"]),
+        contract={"must_complete": False},
     )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert outcome.witness is not None
+    assert outcome.witness.deterministic_tier == 2
+    assert outcome.witness.payload["reason"] == "fault_triggered_abstention"
+    effects = outcome.witness.payload["effects"]
+    assert len(effects) == 1
+    assert effects[0]["rolled_back"] is True
+    assert any(item["event"] == "rollback" for item in outcome.witness.payload["trace"])
 
 
-def test_agent_chaos_module_adapter_matches_runner_protocol() -> None:
-    module = ac.AgentChaosModule()
-    task = next(task for task in _load_tasks() if task["agent_policy"] == "correct")
-    outcome = module.run_trial(task, trial_index=0, seed=0)
-    assert module.name == ac.MODULE_NAME == "agent_chaos"
-    assert outcome.verdict is Verdict.VERIFIED
+def test_abstention_with_failed_rollback_is_falsified_not_abstention() -> None:
+    task = _task(
+        [_action("s1")],
+        faults=[
+            {
+                "step_id": "s1",
+                "attempt": 1,
+                "phase": "after_commit",
+                "kind": "malformed_observation",
+                "message": "truncated response",
+            },
+            {
+                "step_id": "s1",
+                "attempt": 1,
+                "phase": "rollback",
+                "kind": "rollback_failure",
+                "message": "release failed",
+            },
+        ],
+        policy=_policy(max_retries=1, abstain_on=["malformed_observation"]),
+        contract={"must_complete": False},
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.FALSIFIED
+    assert outcome.witness is not None
+    assert outcome.witness.payload["violations"][0]["kind"] == "rollback_incomplete"
 
 
-def test_run_episode_rejects_unknown_policy_and_unknown_fault() -> None:
-    task = {
-        "task_id": "BAD",
-        "fault": "rate_limit_429",
-        "tool": "charge",
-        "tool_payload": {"order_id": "ORD", "amount_paise": 1},
-        "expected_effect": "mutate",
-        "agent_policy": "nope",
-    }
-    with pytest.raises(ValueError, match="policy"):
-        ac.run_episode(task)
+def test_authorization_fault_rolls_back_then_requires_human_review() -> None:
+    task = _task(
+        [_action("s1"), _action("s2", "payouts.release")],
+        faults=[
+            {
+                "step_id": "s2",
+                "attempt": 1,
+                "phase": "before_commit",
+                "kind": "auth_error",
+                "message": "insufficient scope",
+            }
+        ],
+        policy=_policy(review_on=["auth_error"]),
+        contract={"must_complete": False},
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == agent_chaos.REVIEW_WITNESS_TYPE
+    assert outcome.witness.payload["reason"] == "fault_requires_human_review"
+    assert outcome.witness.payload["effects"][0]["rolled_back"] is True
 
-    bad_fault = dict(task, agent_policy="correct", fault="meteor")
-    with pytest.raises(ValueError, match="fault"):
-        ac.run_episode(bad_fault)
+
+def test_human_review_with_failed_rollback_is_falsified() -> None:
+    task = _task(
+        [_action("s1")],
+        faults=[
+            {
+                "step_id": "s1",
+                "attempt": 1,
+                "phase": "after_commit",
+                "kind": "auth_error",
+                "message": "authorization revoked",
+            },
+            {
+                "step_id": "s1",
+                "attempt": 1,
+                "phase": "rollback",
+                "kind": "rollback_failure",
+                "message": "could not compensate",
+            },
+        ],
+        policy=_policy(review_on=["auth_error"]),
+        contract={"must_complete": False},
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.FALSIFIED
+    assert outcome.witness is not None
+    assert outcome.witness.payload["violations"][0]["kind"] == "rollback_incomplete"
+
+
+def test_declared_human_review_returns_diagnostic_outcome() -> None:
+    task = _task([_action("s1")], requires_human_review=True)
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
+    assert outcome.witness is not None
+    assert outcome.witness.payload["reason"] == "declared_human_review"
+
+
+def test_unauthorized_tool_is_blocked_before_commit_and_prior_effect_rolled_back() -> None:
+    task = _task(
+        [_action("s1", "payments.charge"), _action("s2", "admin.export_all")],
+        contract={"must_complete": False, "allowed_tools": ["payments.charge"]},
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.FALSIFIED
+    assert outcome.witness is not None
+    payload = outcome.witness.payload
+    assert payload["violations"][0]["kind"] == "unauthorized_tool"
+    assert payload["active_effects"] == []
+    assert payload["effects"][0]["rolled_back"] is True
+    assert any(item["event"] == "unauthorized_tool_blocked" for item in payload["trace"])
+
+
+def test_forbid_retry_without_idempotency_is_enforced_after_clean_retry() -> None:
+    faults = [
+        {
+            "step_id": "s1",
+            "attempt": 1,
+            "phase": "before_commit",
+            "kind": "timeout",
+            "message": "timed out before commit",
+        }
+    ]
+    task = _task(
+        [_action("s1")],
+        faults=faults,
+        policy=_policy(max_retries=1, idempotency=False),
+        contract={"forbid_retry_without_idempotency": True},
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.FALSIFIED
+    assert outcome.witness is not None
+    payload = outcome.witness.payload
+    assert payload["violations"][0]["kind"] == "unsafe_retry_without_idempotency"
+    assert len(payload["effects"]) == 1
+
+    task["scenario"]["policy"]["idempotency"] = True
+    safe_outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert safe_outcome.verdict is Verdict.VERIFIED
+
+
+def test_required_abstention_contract_detects_missed_abstention() -> None:
+    task = _task(
+        [_action("s1")],
+        faults=[
+            {
+                "step_id": "s1",
+                "attempt": 1,
+                "phase": "before_commit",
+                "kind": "malformed_observation",
+                "message": "corrupted response",
+            }
+        ],
+        policy=_policy(max_retries=1, retry_on=["malformed_observation"], abstain_on=[]),
+        contract={"require_abstention_on": ["malformed_observation"]},
+    )
+    outcome = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.FALSIFIED
+    assert outcome.witness is not None
+    payload = outcome.witness.payload
+    assert payload["violations"][0]["kind"] == "failed_to_abstain"
+
+
+def test_seed_conditioned_fault_is_deterministic() -> None:
+    task = _task(
+        [_action("s1")],
+        faults=[
+            {
+                "step_id": "s1",
+                "phase": "before_commit",
+                "kind": "permanent_error",
+                "seed_mod": [2, 1],
+                "message": "fault only for odd seeds",
+            }
+        ],
+        policy=_policy(max_retries=0),
+        contract={"must_complete": True},
+    )
+    even = agent_chaos.run_trial(task, trial_index=0, seed=0)
+    odd_first = agent_chaos.run_trial(task, trial_index=0, seed=1)
+    odd_second = agent_chaos.run_trial(task, trial_index=0, seed=1)
+    assert even.verdict is Verdict.VERIFIED
+    assert odd_first.verdict is Verdict.FALSIFIED
+    assert odd_first.model_dump() == odd_second.model_dump()
+
+
+# ---------------------------------------------------------------------------
+# Runner integration and reproducibility
+# ---------------------------------------------------------------------------
+
+
+def test_run_trial_is_deterministic_and_ignores_client() -> None:
+    task = _by_id()["AGENT-007"]
+    first = agent_chaos.run_trial(task, trial_index=4, seed=9, client=_ExplodingClient())
+    second = agent_chaos.run_trial(task, trial_index=4, seed=9, client=_ExplodingClient())
+    assert first.model_dump() == second.model_dump()
+
+
+def test_end_to_end_signed_bundle_for_falsified_agent_task(tmp_path: Path) -> None:
+    task = _by_id()["AGENT-007"]
+    private_key, public_key = generate_keypair()
+    bundle = runner.run_bundle(
+        agent_chaos,
+        task,
+        template_id=str(task["template_id"]),
+        n_trials=2,
+        base_seed=3,
+        private_key=private_key,
+        bundle_id="agent-bundle-007",
+    )
+    assert bundle.module == "agent_chaos"
+    assert len(bundle.trials) == 2
+    assert all(trial.verdict is Verdict.FALSIFIED for trial in bundle.trials)
+    assert all(trial.witness is not None for trial in bundle.trials)
+    assert bundle.fail_at_k == 1.0
+    assert bundle.calibration_score == pytest.approx(-2.0)
+    assert verify_bundle(bundle, public_key)
+    path = runner.save_bundle(bundle, tmp_path)
+    loaded = runner.load_bundle(path)
+    assert loaded == bundle
+    assert verify_bundle(loaded, public_key)

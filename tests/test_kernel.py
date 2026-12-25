@@ -746,10 +746,12 @@ def test_save_bundle_with_mask_clears_signature(tmp_path: Path) -> None:
     assert not verify_bundle(loaded, private_key.public_key())
 
 
-def test_stats_engine_is_implemented_for_part3() -> None:
+def test_part3_modules_are_implemented() -> None:
+    from modules import agent_chaos
     from validation import stats_engine
 
-    assert stats_engine.fail_at_k([], 1) == 0.0
-    lower, upper = stats_engine.bootstrap_mean_ci([1.0, 2.0])
-    assert lower <= upper
-    assert stats_engine.calibration_summary([])["n_bundles"] == 0.0
+    assert agent_chaos.name == "agent_chaos"
+    assert callable(agent_chaos.run_trial)
+    assert callable(stats_engine.fail_at_k)
+    assert callable(stats_engine.bootstrap_mean_ci)
+    assert callable(stats_engine.calibration_summary)

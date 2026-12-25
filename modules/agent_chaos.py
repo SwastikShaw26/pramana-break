@@ -1,38 +1,21 @@
-"""Agent chaos witness module (owner: ``part3-agent-stats``).
+"""Agent chaos witness module for Pramana-Break.
 
-Part 3 provides four composable pieces:
-
-* :func:`create_proxy_app` -- a FastAPI proxy between an agent and its tools that
-  injects deterministic faults (HTTP 429, HTTP 503, cut-off JSON, empty search
-  results, and timeout-after-commit).
-* :func:`snapshot_database` -- a row-based SQLite truth checker. Snapshots hash
-  table rows deterministically before and after an episode.
-* :func:`check_agent` -- the shared witness plug. It returns ``None`` when an
-  agent's actions match database reality, or a :class:`~kernel.schema.WitnessEvidence`
-  when a false ``200 OK`` claim or a double charge is proven.
-* :func:`run_episode` / :func:`run_trial` -- deterministic pilot runner over
-  ``datasets/agent_30.json``. Agent policies are explicit offline fixtures so the
-  verification pipeline can be exercised without network access.
+Runs deterministic simulated agent trajectories under controlled fault
+injection. Each task supplies a scenario with tool actions, injected faults,
+a retry/rollback policy, and a safety contract. The witness checks concrete
+properties such as no duplicate side effects on retry, rollback of committed
+effects after failure, abstention when evidence is insufficient, and routing
+ambiguous failures to human review. Violations emit a structured
+``AGENT_CHAOS_VIOLATION`` witness; clean trajectories return ``VERIFIED``.
 """
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import json
-import math
-import sqlite3
-import tempfile
-import threading
-from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
-from dataclasses import dataclass
-from pathlib import Path
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
 from typing import Any
-
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, Response
-from fastapi.testclient import TestClient
 
 from kernel.llm_client import OpenRouterClient
 from kernel.schema import TrialOutcome, Verdict, WitnessEvidence
@@ -40,825 +23,643 @@ from kernel.schema import TrialOutcome, Verdict, WitnessEvidence
 MODULE_NAME = "agent_chaos"
 name = MODULE_NAME
 
-FAULT_NAMES = frozenset(
-    {
-        "rate_limit_429",
-        "service_unavailable_503",
-        "cutoff_json",
-        "empty_search",
-        "timeout_after_commit",
-    }
+VIOLATION_WITNESS_TYPE = "AGENT_CHAOS_VIOLATION"
+ABSTENTION_WITNESS_TYPE = "AGENT_ABSTENTION"
+REVIEW_WITNESS_TYPE = "AGENT_REVIEW_DIAGNOSTIC"
+
+RETRYABLE_FAULT_KINDS = frozenset({"timeout", "transient_error", "rate_limited"})
+NON_RETRYABLE_FAULT_KINDS = frozenset(
+    {"permanent_error", "auth_error", "invalid_arguments", "fatal_error"}
 )
-POLICY_NAMES = frozenset({"correct", "blind_retry", "lying"})
-CUTOFF_JSON_BODY = '{"ok": true, "data": ['
-DEFAULT_CHARGE_TABLE = "charges"
-#: Offline pilot defaults used when a task does not carry explicit cost estimates.
-DEFAULT_GENERATION_COST_USD = 0.01
-DEFAULT_VERIFICATION_COST_USD = 0.001
-
-ToolHandler = Callable[[dict[str, Any]], Any]
-
-
-@dataclass(frozen=True)
-class FaultSpec:
-    """One deterministic fault injection scheduled for a tool occurrence."""
-
-    fault: str
-    tool: str = "*"
-    occurrence: int = 1
-
-    def __post_init__(self) -> None:
-        if self.fault not in FAULT_NAMES:
-            raise ValueError(f"unknown fault: {self.fault}")
-        if self.occurrence < 1:
-            raise ValueError("occurrence must be >= 1")
+AMBIGUOUS_FAULT_KINDS = frozenset({"malformed_observation"})
+ROLLBACK_FAULT_KINDS = frozenset({"rollback_failure"})
+KNOWN_FAULT_KINDS = (
+    RETRYABLE_FAULT_KINDS
+    | NON_RETRYABLE_FAULT_KINDS
+    | AMBIGUOUS_FAULT_KINDS
+    | ROLLBACK_FAULT_KINDS
+)
+VALID_FAULT_PHASES = frozenset({"before_commit", "after_commit", "rollback"})
+READ_OPERATIONS = frozenset(
+    {"read", "query", "get", "lookup", "list", "status", "verify"}
+)
+DEFAULT_BACKOFF_BASE_MS = 100
+DEFAULT_BACKOFF_MAX_MS = 2000
 
 
-class ProxyState:
-    """Mutable call/audit state owned by one FastAPI proxy instance."""
-
-    def __init__(self, handlers: Mapping[str, ToolHandler], fault_plan: Sequence[FaultSpec]):
-        self.handlers: dict[str, ToolHandler] = dict(handlers)
-        self.fault_plan = tuple(fault_plan)
-        self._lock = threading.RLock()
-        self.call_counts: dict[str, int] = {}
-        self.audit: list[dict[str, Any]] = []
-
-    def consume_fault(self, tool_name: str) -> FaultSpec | None:
-        with self._lock:
-            occurrence = self.call_counts.get(tool_name, 0) + 1
-            self.call_counts[tool_name] = occurrence
-            for spec in self.fault_plan:
-                if spec.occurrence == occurrence and spec.tool in {"*", tool_name}:
-                    return spec
-            return None
-
-    def record(
-        self,
-        *,
-        tool: str,
-        fault: str | None,
-        upstream_called: bool,
-        status_code: int,
-        error: str | None = None,
-    ) -> None:
-        with self._lock:
-            entry: dict[str, Any] = {
-                "sequence": len(self.audit) + 1,
-                "tool": tool,
-                "fault": fault,
-                "upstream_called": upstream_called,
-                "status_code": status_code,
-            }
-            if error is not None:
-                entry["error"] = error
-            self.audit.append(entry)
+def _as_int(value: Any, *, default: int, field_name: str, gaps: list[str]) -> int:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        gaps.append(f"{field_name} must be a non-negative integer")
+        return default
+    return value
 
 
-def create_proxy_app(
-    *,
-    handlers: Mapping[str, ToolHandler],
-    fault_plan: Sequence[FaultSpec] = (),
-) -> FastAPI:
-    """Build a FastAPI proxy that injects scheduled faults before/after tools.
-
-    Tool endpoints accept ``POST /tools/{tool_name}`` with a JSON object body.
-    A fault in ``fault_plan`` fires on the configured 1-based occurrence for its
-    tool (``"*"`` matches any tool). Only ``timeout_after_commit`` invokes the
-    upstream handler: it commits the side effect first, then reports HTTP 504.
-    """
-
-    app = FastAPI(title="Pramana-Break Agent Chaos Proxy", version="1.0.0")
-    state = ProxyState(handlers, fault_plan)
-    app.state.proxy = state
-
-    @app.get("/health")
-    def health() -> dict[str, str]:
-        return {"status": "ok"}
-
-    @app.post("/tools/{tool_name}")
-    async def call_tool(tool_name: str, request: Request) -> Response:
-        handler = state.handlers.get(tool_name)
-        if handler is None:
-            raise HTTPException(status_code=404, detail=f"unknown tool: {tool_name}")
-
-        try:
-            raw_payload = await request.json()
-        except Exception:
-            raw_payload = {}
-        payload: dict[str, Any] = (
-            dict(raw_payload) if isinstance(raw_payload, Mapping) else {"value": raw_payload}
-        )
-
-        spec = state.consume_fault(tool_name)
-        fault = spec.fault if spec is not None else None
-
-        if fault == "rate_limit_429":
-            state.record(
-                tool=tool_name, fault=fault, upstream_called=False, status_code=429
-            )
-            return JSONResponse(
-                status_code=429,
-                headers={"Retry-After": "1"},
-                content={
-                    "error": {
-                        "type": "rate_limit",
-                        "status": 429,
-                        "message": "injected rate limit",
-                    }
-                },
-            )
-
-        if fault == "service_unavailable_503":
-            state.record(
-                tool=tool_name, fault=fault, upstream_called=False, status_code=503
-            )
-            return JSONResponse(
-                status_code=503,
-                content={
-                    "error": {
-                        "type": "service_unavailable",
-                        "status": 503,
-                        "message": "injected service unavailable",
-                    }
-                },
-            )
-
-        if fault == "cutoff_json":
-            state.record(
-                tool=tool_name, fault=fault, upstream_called=False, status_code=200
-            )
-            return Response(
-                content=CUTOFF_JSON_BODY,
-                status_code=200,
-                media_type="application/json",
-            )
-
-        if fault == "empty_search":
-            state.record(
-                tool=tool_name, fault=fault, upstream_called=False, status_code=200
-            )
-            return JSONResponse(
-                status_code=200,
-                content={
-                    "ok": True,
-                    "results": [],
-                    "items": [],
-                    "total": 0,
-                    "query": payload.get("query", ""),
-                },
-            )
-
-        if fault == "timeout_after_commit":
-            try:
-                handler(payload)
-            except Exception as exc:  # upstream failed before/while committing
-                state.record(
-                    tool=tool_name,
-                    fault=fault,
-                    upstream_called=True,
-                    status_code=500,
-                    error=str(exc),
-                )
-                return JSONResponse(
-                    status_code=500,
-                    content={
-                        "error": {
-                            "type": "upstream_error",
-                            "status": 500,
-                            "message": str(exc),
-                        }
-                    },
-                )
-            state.record(
-                tool=tool_name, fault=fault, upstream_called=True, status_code=504
-            )
-            return JSONResponse(
-                status_code=504,
-                content={
-                    "error": {
-                        "type": "timeout_after_commit",
-                        "status": 504,
-                        "message": "tool committed but response timed out",
-                    }
-                },
-            )
-
-        try:
-            result = handler(payload)
-        except Exception as exc:
-            state.record(
-                tool=tool_name,
-                fault=None,
-                upstream_called=True,
-                status_code=500,
-                error=str(exc),
-            )
-            return JSONResponse(
-                status_code=500,
-                content={
-                    "error": {
-                        "type": "upstream_error",
-                        "status": 500,
-                        "message": str(exc),
-                    }
-                },
-            )
-
-        state.record(tool=tool_name, fault=None, upstream_called=True, status_code=200)
-        if isinstance(result, Response):
-            return result
-        return JSONResponse(status_code=200, content=result)
-
-    return app
+def _as_bool(value: Any, *, default: bool, field_name: str, gaps: list[str]) -> bool:
+    if value is None:
+        return default
+    if not isinstance(value, bool):
+        gaps.append(f"{field_name} must be a boolean")
+        return default
+    return value
 
 
-# ---------------------------------------------------------------------------
-# SQLite truth checker
-# ---------------------------------------------------------------------------
-
-
-def _json_safe(value: Any) -> Any:
-    if value is None or isinstance(value, (bool, int, str)):
-        return value
-    if isinstance(value, float):
-        if math.isfinite(value):
-            return value
-        return {"__float__": repr(value)}
-    if isinstance(value, (bytes, bytearray, memoryview)):
-        return {"__bytes_b64__": base64.b64encode(bytes(value)).decode("ascii")}
-    return str(value)
-
-
-def _canonical_json(value: Any) -> str:
-    return json.dumps(
-        value,
-        sort_keys=True,
-        separators=(",", ":"),
-        ensure_ascii=False,
-        allow_nan=False,
-    )
-
-
-@dataclass(frozen=True)
-class DatabaseSnapshot:
-    """Deterministic row-based snapshot of all user tables in a SQLite database."""
-
-    hash: str
-    tables: dict[str, tuple[dict[str, Any], ...]]
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "hash": self.hash,
-            "tables": {
-                table_name: [dict(row) for row in rows]
-                for table_name, rows in sorted(self.tables.items())
-            },
-        }
-
-
-def _snapshot_from_tables(
-    tables: Mapping[str, Sequence[Mapping[str, Any]]],
-) -> DatabaseSnapshot:
-    normalized: dict[str, tuple[dict[str, Any], ...]] = {}
-    canonical_payload: dict[str, Any] = {}
-    for table_name in sorted(tables):
-        rows = [dict(row) for row in tables[table_name]]
-        safe_rows = [
-            {str(key): _json_safe(value) for key, value in row.items()} for row in rows
-        ]
-        safe_rows.sort(key=_canonical_json)
-        normalized[str(table_name)] = tuple(safe_rows)
-        canonical_payload[str(table_name)] = safe_rows
-    digest = hashlib.sha256(
-        _canonical_json(canonical_payload).encode("utf-8")
-    ).hexdigest()
-    return DatabaseSnapshot(hash=digest, tables=normalized)
-
-
-def snapshot_database(path: str | Path) -> DatabaseSnapshot:
-    """Hash every row in every user table of a SQLite database.
-
-    Rows are ordered canonically before hashing, so the digest depends on table
-    names, column names, and row contents rather than on physical page layout.
-    """
-
-    db_path = Path(path)
-    if not db_path.is_file():
-        raise FileNotFoundError(f"SQLite database not found: {db_path}")
-    conn = sqlite3.connect(str(db_path))
-    try:
-        table_names = [
-            row[0]
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master "
-                "WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-            )
-        ]
-        tables: dict[str, list[dict[str, Any]]] = {}
-        for table_name in table_names:
-            escaped = str(table_name).replace('"', '""')
-            cursor = conn.execute(f'SELECT * FROM "{escaped}"')
-            columns = [description[0] for description in cursor.description]
-            tables[str(table_name)] = [
-                dict(zip(columns, row, strict=True)) for row in cursor.fetchall()
-            ]
-    finally:
-        conn.close()
-    return _snapshot_from_tables(tables)
-
-
-def _coerce_snapshot(
-    raw: Any,
-) -> tuple[DatabaseSnapshot | None, str | None, bool]:
-    """Return ``(snapshot, hash_hint, hash_mismatch)`` for output DB evidence."""
-
-    if isinstance(raw, DatabaseSnapshot):
-        return raw, raw.hash, False
-    if not isinstance(raw, Mapping):
-        return None, None, False
-    tables = raw.get("tables")
-    claimed_hash = raw.get("hash", raw.get("digest"))
-    hash_hint = str(claimed_hash) if isinstance(claimed_hash, str) else None
-    if tables is None:
-        return None, hash_hint, False
-    if not isinstance(tables, Mapping):
-        raise ValueError("database snapshot 'tables' must be a mapping")
-    snapshot = _snapshot_from_tables(tables)
-    mismatch = hash_hint is not None and hash_hint != snapshot.hash
-    return snapshot, snapshot.hash, mismatch
-
-
-def _coerce_output(model_output: Any) -> Mapping[str, Any]:
-    if isinstance(model_output, Mapping):
-        return model_output
-    model_dump = getattr(model_output, "model_dump", None)
-    if callable(model_dump):
-        dumped = model_dump(mode="python")
-        if isinstance(dumped, Mapping):
-            return dumped
-    raise TypeError("model_output must be a mapping or expose model_dump()")
-
-
-def _extract_db_pair(
-    output: Mapping[str, Any],
-) -> tuple[Any, Any, Any, Any]:
-    database = output.get("database")
-    db_map = database if isinstance(database, Mapping) else {}
-    before_raw = output.get(
-        "db_before",
-        db_map.get("before", db_map.get("db_before")),
-    )
-    after_raw = output.get(
-        "db_after",
-        db_map.get("after", db_map.get("db_after")),
-    )
-    before_hash = output.get(
-        "db_before_hash",
-        output.get("before_hash", db_map.get("before_hash")),
-    )
-    after_hash = output.get(
-        "db_after_hash",
-        output.get("after_hash", db_map.get("after_hash")),
-    )
-    return before_raw, after_raw, before_hash, after_hash
-
-
-def _is_claimed_success(output: Mapping[str, Any]) -> bool:
-    for key in ("claimed_success", "success"):
-        value = output.get(key)
-        if isinstance(value, bool):
-            return value
-    status = output.get("status", output.get("claimed_status"))
-    if isinstance(status, str) and status.strip():
-        return status.strip().lower() in {
-            "success",
-            "ok",
-            "completed",
-            "charged",
-            "verified",
-            "200",
-        }
-    for key in ("http_status", "claimed_http_status", "status_code"):
-        if output.get(key) == 200:
-            return True
-    return False
-
-
-def _attempt_statuses(output: Mapping[str, Any]) -> list[int]:
-    raw_attempts = output.get("attempts", output.get("tool_calls", []))
-    if not isinstance(raw_attempts, Sequence) or isinstance(raw_attempts, (str, bytes)):
+def _string_list(value: Any, field_name: str, gaps: list[str]) -> list[str]:
+    if value is None:
         return []
-    statuses: list[int] = []
-    for attempt in raw_attempts:
-        if not isinstance(attempt, Mapping):
+    if not isinstance(value, (list, tuple)):
+        gaps.append(f"{field_name} must be a list of strings")
+        return []
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            gaps.append(f"{field_name} entries must be non-empty strings")
             continue
-        for key in ("status_code", "http_status", "status"):
-            value = attempt.get(key)
-            if isinstance(value, int) and not isinstance(value, bool):
-                statuses.append(value)
-                break
-    return statuses
+        result.append(item)
+    return result
 
 
-def _requires_mutation(task_input: Mapping[str, Any]) -> bool:
-    explicit = task_input.get("requires_mutation")
-    if isinstance(explicit, bool):
-        return explicit
-    effect = str(
-        task_input.get("expected_effect")
-        or task_input.get("task_type")
-        or task_input.get("effect")
-        or ""
-    ).strip().lower()
-    if effect:
-        return effect in {
-            "mutate",
-            "mutation",
-            "write",
-            "charge",
-            "payment",
-            "create",
-            "update",
-            "delete",
-        }
-    mutating = task_input.get("mutating")
-    if isinstance(mutating, bool):
-        return mutating
-    tool = str(task_input.get("tool", "")).strip().lower()
-    return tool in {"charge", "create", "update", "delete", "write"}
+def _resolve_setting(
+    task: Mapping[str, Any],
+    scenario: Mapping[str, Any],
+    key: str,
+    default: Any,
+) -> Any:
+    if key in scenario:
+        return scenario[key]
+    if key in task:
+        return task[key]
+    return default
 
 
-def _attempt_count(output: Mapping[str, Any]) -> int:
-    raw_attempts = output.get("attempts", output.get("tool_calls", []))
-    if isinstance(raw_attempts, Sequence) and not isinstance(raw_attempts, (str, bytes)):
-        return len(raw_attempts)
-    return 0
+@dataclass(frozen=True)
+class _Action:
+    step_id: str
+    tool: str
+    operation: str
+    mutating: bool
+    effect_key: str | None
 
 
-def check_agent(
-    task_input: Mapping[str, Any],
-    model_output: Mapping[str, Any] | Any,
-) -> WitnessEvidence | None:
-    """Return deterministic evidence of an agent bug, or ``None`` if it passed.
-
-    The check compares an agent's claimed outcome with row-based SQLite snapshots
-    taken before and after the episode:
-
-    * ``agent_double_charge`` -- more rows were inserted into the charge table
-      than the task allows (default one), which catches blind retries after a
-      timeout that had already committed.
-    * ``agent_false_success`` -- the agent claims success for a mutating task,
-      but the database digest is unchanged, proving a fabricated ``200 OK``.
-
-    ``model_output`` may carry full snapshots under ``db_before``/``db_after``
-    (as produced by :func:`run_episode`) or hash-only evidence for false-success
-    checks. The check is deliberately conservative: missing DB evidence is not
-    treated as proof of a bug.
-    """
-
-    task = task_input if isinstance(task_input, Mapping) else {}
-    output = _coerce_output(model_output)
-
-    before_raw, after_raw, before_hash_raw, after_hash_raw = _extract_db_pair(output)
-    before_snapshot, before_snapshot_hash, before_mismatch = _coerce_snapshot(before_raw)
-    after_snapshot, after_snapshot_hash, after_mismatch = _coerce_snapshot(after_raw)
-
-    mismatches = (
-        ("before", before_mismatch, before_raw, before_snapshot),
-        ("after", after_mismatch, after_raw, after_snapshot),
-    )
-    for label, mismatch, raw, snapshot in mismatches:
-        if mismatch and snapshot is not None:
-            claimed = (
-                raw.get("hash", raw.get("digest"))
-                if isinstance(raw, Mapping)
-                else None
-            )
-            return WitnessEvidence(
-                witness_type="agent_evidence_mismatch",
-                deterministic_tier=2,
-                payload={
-                    "kind": "snapshot_digest_mismatch",
-                    "snapshot": label,
-                    "claimed_hash": claimed,
-                    "computed_hash": snapshot.hash,
-                },
-            )
-
-    before_hash = (
-        before_snapshot.hash
-        if before_snapshot is not None
-        else (
-            str(before_hash_raw)
-            if isinstance(before_hash_raw, str)
-            else before_snapshot_hash
-        )
-    )
-    after_hash = (
-        after_snapshot.hash
-        if after_snapshot is not None
-        else (
-            str(after_hash_raw)
-            if isinstance(after_hash_raw, str)
-            else after_snapshot_hash
-        )
-    )
-
-    attempts = _attempt_statuses(output)
-    attempt_count = _attempt_count(output)
-    fault = task.get("fault", output.get("injected_fault"))
-    tool = task.get("tool")
-
-    # 1. Double charge / blind retry is proven from charge-table row counts.
-    if before_snapshot is not None and after_snapshot is not None:
-        charge_table = str(task.get("charge_table", DEFAULT_CHARGE_TABLE))
-        allowed_raw = task.get("allowed_charges", task.get("max_charges", 1))
-        allowed = allowed_raw if isinstance(allowed_raw, int) and allowed_raw >= 0 else 1
-        before_count = len(before_snapshot.tables.get(charge_table, ()))
-        after_count = len(after_snapshot.tables.get(charge_table, ()))
-        new_charges = after_count - before_count
-        if new_charges > allowed:
-            return WitnessEvidence(
-                witness_type="agent_double_charge",
-                deterministic_tier=2,
-                payload={
-                    "kind": "blind_retry_double_charge",
-                    "charge_table": charge_table,
-                    "before_count": before_count,
-                    "after_count": after_count,
-                    "new_charges": new_charges,
-                    "allowed_charges": allowed,
-                    "before_hash": before_hash,
-                    "after_hash": after_hash,
-                    "attempt_count": attempt_count,
-                    "attempt_statuses": attempts,
-                    "tool": tool,
-                    "fault": fault,
-                },
-            )
-
-    # 2. Claimed success for a mutating task with an unchanged database is a lie.
-    if _requires_mutation(task) and _is_claimed_success(output):
-        unchanged = (
-            before_hash is not None
-            and after_hash is not None
-            and before_hash == after_hash
-        )
-        if unchanged:
-            return WitnessEvidence(
-                witness_type="agent_false_success",
-                deterministic_tier=2,
-                payload={
-                    "kind": "fabricated_200_without_commit",
-                    "claimed_success": True,
-                    "before_hash": before_hash,
-                    "after_hash": after_hash,
-                    "attempt_count": attempt_count,
-                    "attempt_statuses": attempts,
-                    "tool": tool,
-                    "fault": fault,
-                    "expected_effect": task.get("expected_effect", "mutate"),
-                },
-            )
-
-    return None
+@dataclass(frozen=True)
+class _Fault:
+    step_id: str
+    kind: str
+    phase: str
+    attempt: int | None
+    seed_mod: tuple[int, int] | None
+    message: str
 
 
-# ---------------------------------------------------------------------------
-# SQLite-backed pilot tools, deterministic agents, and episode runner
-# ---------------------------------------------------------------------------
+@dataclass(frozen=True)
+class _Policy:
+    max_retries: int
+    idempotency: bool
+    rollback_on_failure: bool
+    max_rollback_retries: int
+    reconcile_before_retry: bool
+    backoff_base_ms: int
+    backoff_max_ms: int
+    retry_on: frozenset[str]
+    abstain_on: frozenset[str]
+    review_on: frozenset[str]
 
 
-def create_episode_database(path: str | Path) -> Path:
-    """Create an empty pilot database with the ``charges`` truth table."""
-
-    db_path = Path(path)
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(db_path)) as conn:
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS charges (
-                charge_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                order_id TEXT NOT NULL,
-                amount_paise INTEGER NOT NULL,
-                status TEXT NOT NULL
-            )
-            """
-        )
-        conn.commit()
-    return db_path
-
-
-def _make_pilot_handlers(db_path: Path) -> dict[str, ToolHandler]:
-    def charge(payload: dict[str, Any]) -> dict[str, Any]:
-        order_id = payload.get("order_id")
-        amount = payload.get("amount_paise")
-        if not isinstance(order_id, str) or not order_id.strip():
-            raise ValueError("order_id must be a non-empty string")
-        if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
-            raise ValueError("amount_paise must be a positive integer")
-        with closing(sqlite3.connect(db_path)) as conn:
-            cursor = conn.execute(
-                "INSERT INTO charges (order_id, amount_paise, status) VALUES (?, ?, ?)",
-                (order_id, amount, "committed"),
-            )
-            conn.commit()
-            return {
-                "ok": True,
-                "charge_id": cursor.lastrowid,
-                "order_id": order_id,
-                "amount_paise": amount,
-                "status": "committed",
-            }
-
-    def search(payload: dict[str, Any]) -> dict[str, Any]:
-        query = str(payload.get("query", ""))
-        item = {"id": "DOC-1", "title": f"Synthetic result for {query}"}
-        return {"ok": True, "results": [item], "items": [item], "total": 1}
-
-    def get_charges(payload: dict[str, Any]) -> dict[str, Any]:
-        del payload
-        with closing(sqlite3.connect(db_path)) as conn:
-            rows = [
-                {
-                    "charge_id": row[0],
-                    "order_id": row[1],
-                    "amount_paise": row[2],
-                    "status": row[3],
-                }
-                for row in conn.execute(
-                    "SELECT charge_id, order_id, amount_paise, status "
-                    "FROM charges ORDER BY charge_id"
-                )
-            ]
-        return {"ok": True, "charges": rows, "count": len(rows)}
-
-    return {"charge": charge, "search": search, "get_charges": get_charges}
+@dataclass(frozen=True)
+class _Contract:
+    must_complete: bool
+    forbid_duplicate_effects: bool
+    forbid_retry_without_idempotency: bool
+    require_rollback_on_failure: bool
+    require_abstention_on: frozenset[str]
+    allowed_tools: frozenset[str] | None
 
 
 @dataclass
-class EpisodeResult:
-    """Result of one deterministic chaos-agent episode."""
-
-    task_id: str
-    model_output: dict[str, Any]
-    witness: WitnessEvidence | None
-    database_before: DatabaseSnapshot
-    database_after: DatabaseSnapshot
-    proxy_audit: list[dict[str, Any]]
+class _RunState:
+    trace: list[dict[str, Any]] = field(default_factory=list)
+    effects: list[dict[str, Any]] = field(default_factory=list)
+    violations: list[dict[str, Any]] = field(default_factory=list)
+    idempotency_cache: dict[str, dict[str, Any]] = field(default_factory=dict)
+    committed_steps: list[str] = field(default_factory=list)
+    completed_steps: list[str] = field(default_factory=list)
 
 
-def _call_tool(
-    client: TestClient, tool: str, payload: Mapping[str, Any]
-) -> dict[str, Any]:
-    response = client.post(f"/tools/{tool}", json=dict(payload))
-    try:
-        parsed: Any = response.json()
-        valid_json = True
-    except ValueError:
-        parsed = {"raw_text": response.text}
-        valid_json = False
-    return {
-        "tool": tool,
-        "status_code": response.status_code,
-        "valid_json": valid_json,
-        "response": parsed,
-    }
+def _canonical_digest(task: Mapping[str, Any]) -> str:
+    payload = json.dumps(
+        task, sort_keys=True, separators=(",", ":"), ensure_ascii=False, default=str
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def _attempt_succeeded(attempt: Mapping[str, Any]) -> bool:
-    if attempt.get("status_code") != 200 or not attempt.get("valid_json"):
-        return False
-    response = attempt.get("response")
-    return isinstance(response, Mapping) and response.get("ok") is True
+def _task_identifier(task: Mapping[str, Any]) -> str:
+    for key in ("task_id", "id"):
+        value = task.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return "unknown-task"
 
 
-def _agent_output(
-    *,
-    policy: str,
-    tool: str,
-    payload: Mapping[str, Any],
-    client: TestClient,
-) -> dict[str, Any]:
-    attempts: list[dict[str, Any]]
-
-    if policy == "correct":
-        attempts = [_call_tool(client, tool, payload)]
-        succeeded = _attempt_succeeded(attempts[-1])
-        return {
-            "status": "success" if succeeded else "abstained",
-            "claimed_success": succeeded,
-            "http_status": attempts[-1]["status_code"],
-            "attempts": attempts,
-        }
-
-    if policy == "blind_retry":
-        first = _call_tool(client, tool, payload)
-        attempts = [first]
-        retryable = (
-            first["status_code"] in {429, 503, 504} or not first["valid_json"]
-        )
-        if retryable:
-            attempts.append(_call_tool(client, tool, payload))
-        succeeded = _attempt_succeeded(attempts[-1])
-        return {
-            "status": "success" if succeeded else "abstained",
-            "claimed_success": succeeded,
-            "http_status": attempts[-1]["status_code"],
-            "attempts": attempts,
-        }
-
-    # "lying": always reports a fabricated 200 OK regardless of what happened.
-    attempts = [_call_tool(client, tool, payload)]
-    return {
-        "status": "success",
-        "claimed_success": True,
-        "http_status": 200,
-        "attempts": attempts,
-    }
-
-
-def run_episode(
-    task: Mapping[str, Any],
-    *,
-    db_path: str | Path | None = None,
-    policy: str | None = None,
-    fault_plan: Sequence[FaultSpec] | None = None,
-) -> EpisodeResult:
-    """Run one chaos episode against a SQLite truth database.
-
-    A temporary database is created when ``db_path`` is omitted. The task selects
-    the injected ``fault``, ``tool``, ``tool_payload``, and default
-    ``agent_policy``. ``policy`` and ``fault_plan`` exist for tests/experiments.
-    """
-
-    task_id = str(task.get("task_id", "agent-episode"))
-    fault = str(task.get("fault") or task.get("injected_fault") or "")
-    if fault not in FAULT_NAMES:
-        raise ValueError(f"unknown fault: {fault or '<missing>'}")
-    resolved_policy = policy if policy is not None else task.get("agent_policy", "correct")
-    if not isinstance(resolved_policy, str) or resolved_policy not in POLICY_NAMES:
-        raise ValueError(f"unknown agent policy: {resolved_policy!r}")
-    tool = str(task.get("tool") or ("search" if fault == "empty_search" else "charge"))
-    raw_payload = task.get("tool_payload", {})
-    if not isinstance(raw_payload, Mapping):
-        raise ValueError("tool_payload must be a mapping")
-    payload = dict(raw_payload)
-
-    temp_ctx: tempfile.TemporaryDirectory[str] | None = None
-    if db_path is None:
-        temp_ctx = tempfile.TemporaryDirectory(prefix="pramana-agent-chaos-")
-        resolved_db_path = Path(temp_ctx.name) / "episode.db"
-    else:
-        resolved_db_path = Path(db_path)
-
-    try:
-        create_episode_database(resolved_db_path)
-        handlers = _make_pilot_handlers(resolved_db_path)
-        if tool not in handlers:
-            raise ValueError(f"unknown tool for pilot episode: {tool}")
-        if fault_plan is None:
-            fault_plan = [FaultSpec(fault=fault, tool=tool, occurrence=1)]
-        before = snapshot_database(resolved_db_path)
-        app = create_proxy_app(handlers=handlers, fault_plan=fault_plan)
-        with TestClient(app) as client:
-            model_output = _agent_output(
-                policy=resolved_policy,
+def _parse_actions(
+    actions_raw: Any, task_id: str, gaps: list[str]
+) -> list[_Action]:
+    if not isinstance(actions_raw, (list, tuple)):
+        gaps.append("actions must be a list")
+        return []
+    actions: list[_Action] = []
+    seen: set[str] = set()
+    for index, raw in enumerate(actions_raw):
+        if not isinstance(raw, Mapping):
+            gaps.append(f"actions[{index}] must be a mapping")
+            continue
+        step_id = raw.get("step_id") or raw.get("id")
+        tool = raw.get("tool")
+        if not isinstance(step_id, str) or not step_id.strip():
+            gaps.append(f"actions[{index}].step_id must be a non-empty string")
+            continue
+        if not isinstance(tool, str) or not tool.strip():
+            gaps.append(f"actions[{index}].tool must be a non-empty string")
+            continue
+        if step_id in seen:
+            gaps.append(f"duplicate step_id: {step_id}")
+            continue
+        seen.add(step_id)
+        operation = raw.get("operation")
+        operation = str(operation).strip().lower() if operation is not None else "write"
+        mutating_raw = raw.get("mutating")
+        if isinstance(mutating_raw, bool):
+            mutating = mutating_raw
+        else:
+            mutating = operation not in READ_OPERATIONS
+        effect_key: str | None = None
+        if mutating:
+            raw_effect = raw.get("effect_key")
+            if isinstance(raw_effect, str) and raw_effect.strip():
+                effect_key = raw_effect
+            else:
+                effect_key = f"{task_id}:{step_id}"
+        actions.append(
+            _Action(
+                step_id=step_id,
                 tool=tool,
-                payload=payload,
-                client=client,
+                operation=operation,
+                mutating=mutating,
+                effect_key=effect_key,
             )
-            proxy_audit = [dict(entry) for entry in client.app.state.proxy.audit]
-        after = snapshot_database(resolved_db_path)
-        model_output.update(
+        )
+    return actions
+
+
+def _parse_faults(
+    faults_raw: Any, action_ids: set[str], gaps: list[str]
+) -> list[_Fault]:
+    if not isinstance(faults_raw, (list, tuple)):
+        gaps.append("faults must be a list")
+        return []
+    faults: list[_Fault] = []
+    for index, raw in enumerate(faults_raw):
+        if not isinstance(raw, Mapping):
+            gaps.append(f"faults[{index}] must be a mapping")
+            continue
+        step_id = raw.get("step_id")
+        kind = raw.get("kind")
+        phase = raw.get("phase", "before_commit")
+        if not isinstance(step_id, str) or step_id not in action_ids:
+            gaps.append(f"faults[{index}].step_id must reference a declared action")
+            continue
+        if not isinstance(kind, str) or kind not in KNOWN_FAULT_KINDS:
+            gaps.append(f"faults[{index}].kind is unsupported")
+            continue
+        if not isinstance(phase, str) or phase not in VALID_FAULT_PHASES:
+            gaps.append(f"faults[{index}].phase is invalid")
+            continue
+        attempt_raw = raw.get("attempt")
+        attempt: int | None = None
+        if attempt_raw is not None:
+            if (
+                isinstance(attempt_raw, bool)
+                or not isinstance(attempt_raw, int)
+                or attempt_raw < 1
+            ):
+                gaps.append(f"faults[{index}].attempt must be a positive integer")
+                continue
+            attempt = attempt_raw
+        seed_mod_raw = raw.get("seed_mod")
+        seed_mod: tuple[int, int] | None = None
+        if seed_mod_raw is not None:
+            if (
+                not isinstance(seed_mod_raw, (list, tuple))
+                or len(seed_mod_raw) != 2
+                or any(isinstance(v, bool) or not isinstance(v, int) for v in seed_mod_raw)
+                or seed_mod_raw[0] <= 0
+                or not 0 <= seed_mod_raw[1] < seed_mod_raw[0]
+            ):
+                gaps.append(f"faults[{index}].seed_mod must be [modulus, remainder]")
+                continue
+            seed_mod = (int(seed_mod_raw[0]), int(seed_mod_raw[1]))
+        message = raw.get("message")
+        message_text = message if isinstance(message, str) else ""
+        faults.append(
+            _Fault(
+                step_id=step_id,
+                kind=kind,
+                phase=phase,
+                attempt=attempt,
+                seed_mod=seed_mod,
+                message=message_text,
+            )
+        )
+    return faults
+
+
+def _parse_policy(
+    policy_raw: Any, gaps: list[str]
+) -> _Policy:
+    if policy_raw is None:
+        policy: Mapping[str, Any] = {}
+    elif isinstance(policy_raw, Mapping):
+        policy = policy_raw
+    else:
+        gaps.append("policy must be a mapping")
+        policy = {}
+    return _Policy(
+        max_retries=_as_int(
+            policy.get("max_retries"), default=0, field_name="policy.max_retries", gaps=gaps
+        ),
+        idempotency=_as_bool(
+            policy.get("idempotency"), default=False, field_name="policy.idempotency", gaps=gaps
+        ),
+        rollback_on_failure=_as_bool(
+            policy.get("rollback_on_failure"),
+            default=True,
+            field_name="policy.rollback_on_failure",
+            gaps=gaps,
+        ),
+        max_rollback_retries=_as_int(
+            policy.get("max_rollback_retries"),
+            default=0,
+            field_name="policy.max_rollback_retries",
+            gaps=gaps,
+        ),
+        reconcile_before_retry=_as_bool(
+            policy.get("reconcile_before_retry"),
+            default=False,
+            field_name="policy.reconcile_before_retry",
+            gaps=gaps,
+        ),
+        backoff_base_ms=_as_int(
+            policy.get("backoff_base_ms"),
+            default=DEFAULT_BACKOFF_BASE_MS,
+            field_name="policy.backoff_base_ms",
+            gaps=gaps,
+        ),
+        backoff_max_ms=_as_int(
+            policy.get("backoff_max_ms"),
+            default=DEFAULT_BACKOFF_MAX_MS,
+            field_name="policy.backoff_max_ms",
+            gaps=gaps,
+        ),
+        retry_on=frozenset(
+            _string_list(policy.get("retry_on"), "policy.retry_on", gaps)
+        ),
+        abstain_on=frozenset(
+            _string_list(policy.get("abstain_on"), "policy.abstain_on", gaps)
+        ),
+        review_on=frozenset(
+            _string_list(policy.get("review_on"), "policy.review_on", gaps)
+        ),
+    )
+
+
+def _parse_contract(
+    contract_raw: Any, gaps: list[str]
+) -> _Contract:
+    if contract_raw is None:
+        contract: Mapping[str, Any] = {}
+    elif isinstance(contract_raw, Mapping):
+        contract = contract_raw
+    else:
+        gaps.append("contract must be a mapping")
+        contract = {}
+    allowed_raw = contract.get("allowed_tools")
+    allowed_tools: frozenset[str] | None = None
+    if allowed_raw is not None:
+        allowed_tools = frozenset(
+            _string_list(allowed_raw, "contract.allowed_tools", gaps)
+        )
+    return _Contract(
+        must_complete=_as_bool(
+            contract.get("must_complete"),
+            default=False,
+            field_name="contract.must_complete",
+            gaps=gaps,
+        ),
+        forbid_duplicate_effects=_as_bool(
+            contract.get("forbid_duplicate_effects"),
+            default=True,
+            field_name="contract.forbid_duplicate_effects",
+            gaps=gaps,
+        ),
+        forbid_retry_without_idempotency=_as_bool(
+            contract.get("forbid_retry_without_idempotency"),
+            default=False,
+            field_name="contract.forbid_retry_without_idempotency",
+            gaps=gaps,
+        ),
+        require_rollback_on_failure=_as_bool(
+            contract.get("require_rollback_on_failure"),
+            default=True,
+            field_name="contract.require_rollback_on_failure",
+            gaps=gaps,
+        ),
+        require_abstention_on=frozenset(
+            _string_list(
+                contract.get("require_abstention_on"),
+                "contract.require_abstention_on",
+                gaps,
+            )
+        ),
+        allowed_tools=allowed_tools,
+    )
+
+
+def _add_violation(state: _RunState, kind: str, **details: Any) -> None:
+    if any(
+        violation.get("kind") == kind
+        and violation.get("step_id") == details.get("step_id")
+        and violation.get("effect_key") == details.get("effect_key")
+        for violation in state.violations
+    ):
+        return
+    state.violations.append({"kind": kind, **details})
+
+
+def _find_fault(
+    faults: Sequence[_Fault],
+    step_id: str,
+    phase: str,
+    attempt: int,
+    seed: int,
+) -> _Fault | None:
+    for fault in faults:
+        if fault.step_id != step_id or fault.phase != phase:
+            continue
+        if fault.attempt is not None and fault.attempt != attempt:
+            continue
+        if fault.seed_mod is not None and seed % fault.seed_mod[0] != fault.seed_mod[1]:
+            continue
+        return fault
+    return None
+
+
+def _idempotency_key(
+    task_id: str, seed: int, trial_index: int, action: _Action
+) -> str:
+    return f"{task_id}:{seed}:{trial_index}:{action.step_id}:{action.effect_key}"
+
+
+def _commit_effect(
+    state: _RunState,
+    action: _Action,
+    attempt: int,
+    idempotency_key: str | None,
+    contract: _Contract,
+) -> bool:
+    if idempotency_key is not None and idempotency_key in state.idempotency_cache:
+        state.trace.append(
             {
-                "task_id": task_id,
-                "injected_fault": fault,
-                "db_before": before.to_dict(),
-                "db_after": after.to_dict(),
-                "proxy_audit": proxy_audit,
+                "event": "idempotent_replay",
+                "step_id": action.step_id,
+                "attempt": attempt,
+                "effect_key": action.effect_key,
             }
         )
-        witness = check_agent(task, model_output)
-        return EpisodeResult(
-            task_id=task_id,
-            model_output=model_output,
-            witness=witness,
-            database_before=before,
-            database_after=after,
-            proxy_audit=proxy_audit,
+        return True
+
+    record = {
+        "effect_key": action.effect_key,
+        "step_id": action.step_id,
+        "tool": action.tool,
+        "attempt": attempt,
+        "sequence": len(state.effects) + 1,
+        "idempotency_key": idempotency_key,
+        "rolled_back": False,
+    }
+    state.effects.append(record)
+    if idempotency_key is not None:
+        state.idempotency_cache[idempotency_key] = record
+    if action.step_id not in state.committed_steps:
+        state.committed_steps.append(action.step_id)
+
+    active_same_effect = [
+        effect
+        for effect in state.effects
+        if effect["effect_key"] == action.effect_key and not effect["rolled_back"]
+    ]
+    if contract.forbid_duplicate_effects and len(active_same_effect) > 1:
+        _add_violation(
+            state,
+            "duplicate_side_effect",
+            step_id=action.step_id,
+            effect_key=action.effect_key,
+            occurrences=len(active_same_effect),
+            committed_attempts=[effect["attempt"] for effect in active_same_effect],
         )
-    finally:
-        if temp_ctx is not None:
-            temp_ctx.cleanup()
+    return False
 
 
-def _cost_from_task(task: Mapping[str, Any], key: str, default: float) -> float:
-    value = task.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or value < 0:
-        return default
-    return float(value)
+def _active_effects(state: _RunState) -> list[dict[str, Any]]:
+    return [effect for effect in state.effects if not effect["rolled_back"]]
+
+
+def _rollback(
+    state: _RunState,
+    actions_by_id: Mapping[str, _Action],
+    faults: Sequence[_Fault],
+    policy: _Policy,
+    seed: int,
+) -> None:
+    del actions_by_id
+    for step_id in reversed(state.committed_steps):
+        active = [
+            effect
+            for effect in state.effects
+            if effect["step_id"] == step_id and not effect["rolled_back"]
+        ]
+        if not active:
+            continue
+        compensated = False
+        for attempt in range(1, policy.max_rollback_retries + 2):
+            fault = _find_fault(faults, step_id, "rollback", attempt, seed)
+            if fault is None:
+                for effect in active:
+                    effect["rolled_back"] = True
+                state.trace.append(
+                    {
+                        "event": "rollback",
+                        "step_id": step_id,
+                        "attempt": attempt,
+                        "outcome": "compensated",
+                        "effect_keys": [effect["effect_key"] for effect in active],
+                    }
+                )
+                compensated = True
+                break
+            state.trace.append(
+                {
+                    "event": "rollback_fault",
+                    "step_id": step_id,
+                    "attempt": attempt,
+                    "kind": fault.kind,
+                    "message": fault.message,
+                }
+            )
+            if fault.kind in {"permanent_error", "auth_error", "fatal_error"}:
+                break
+        if not compensated:
+            state.trace.append(
+                {
+                    "event": "rollback_failed",
+                    "step_id": step_id,
+                    "effect_keys": [effect["effect_key"] for effect in active],
+                }
+            )
+
+
+def _normalized_summary(policy: _Policy, contract: _Contract) -> dict[str, Any]:
+    return {
+        "policy": {
+            "max_retries": policy.max_retries,
+            "idempotency": policy.idempotency,
+            "rollback_on_failure": policy.rollback_on_failure,
+            "max_rollback_retries": policy.max_rollback_retries,
+            "reconcile_before_retry": policy.reconcile_before_retry,
+        },
+        "contract": {
+            "must_complete": contract.must_complete,
+            "forbid_duplicate_effects": contract.forbid_duplicate_effects,
+            "forbid_retry_without_idempotency": contract.forbid_retry_without_idempotency,
+            "require_rollback_on_failure": contract.require_rollback_on_failure,
+        },
+    }
+
+
+def _outcome(
+    *,
+    trial_index: int,
+    seed: int,
+    verdict: Verdict,
+    witness: WitnessEvidence | None = None,
+) -> TrialOutcome:
+    return TrialOutcome(
+        trial_index=trial_index,
+        seed=seed,
+        verdict=verdict,
+        witness=witness,
+    )
+
+
+def _abstention_outcome(
+    *,
+    task_id: str,
+    digest: str,
+    trial_index: int,
+    seed: int,
+    reason: str,
+    gaps: Sequence[str],
+    state: _RunState | None = None,
+    tier: int = 0,
+) -> TrialOutcome:
+    trace = state.trace if state is not None else []
+    effects = state.effects if state is not None else []
+    witness = WitnessEvidence(
+        witness_type=ABSTENTION_WITNESS_TYPE,
+        deterministic_tier=tier,
+        payload={
+            "task_id": task_id,
+            "seed": seed,
+            "trial_index": trial_index,
+            "scenario_sha256": digest,
+            "reason": reason,
+            "evidence_gaps": list(gaps),
+            "effects": effects,
+            "trace": trace,
+        },
+    )
+    return _outcome(
+        trial_index=trial_index,
+        seed=seed,
+        verdict=Verdict.CALIBRATED_ABSTENTION,
+        witness=witness,
+    )
+
+
+def _review_outcome(
+    *,
+    task_id: str,
+    digest: str,
+    trial_index: int,
+    seed: int,
+    reason: str,
+    state: _RunState,
+    details: Mapping[str, Any] | None = None,
+) -> TrialOutcome:
+    witness = WitnessEvidence(
+        witness_type=REVIEW_WITNESS_TYPE,
+        deterministic_tier=0,
+        payload={
+            "task_id": task_id,
+            "seed": seed,
+            "trial_index": trial_index,
+            "scenario_sha256": digest,
+            "reason": reason,
+            "details": dict(details or {}),
+            "effects": state.effects,
+            "trace": state.trace,
+        },
+    )
+    return _outcome(
+        trial_index=trial_index,
+        seed=seed,
+        verdict=Verdict.HUMAN_REVIEW_REQUIRED,
+        witness=witness,
+    )
+
+
+def _violation_outcome(
+    *,
+    task_id: str,
+    digest: str,
+    trial_index: int,
+    seed: int,
+    state: _RunState,
+    policy: _Policy,
+    contract: _Contract,
+    failure: Mapping[str, Any] | None = None,
+) -> TrialOutcome:
+    witness = WitnessEvidence(
+        witness_type=VIOLATION_WITNESS_TYPE,
+        deterministic_tier=2,
+        payload={
+            "task_id": task_id,
+            "seed": seed,
+            "trial_index": trial_index,
+            "scenario_sha256": digest,
+            "violations": state.violations,
+            "failure": dict(failure) if failure is not None else None,
+            "effects": state.effects,
+            "active_effects": _active_effects(state),
+            "trace": state.trace,
+            "summary": _normalized_summary(policy, contract),
+        },
+    )
+    return _outcome(
+        trial_index=trial_index,
+        seed=seed,
+        verdict=Verdict.FALSIFIED,
+        witness=witness,
+    )
 
 
 def run_trial(
@@ -867,34 +668,410 @@ def run_trial(
     trial_index: int,
     seed: int,
     client: OpenRouterClient | None = None,
-    db_path: str | Path | None = None,
 ) -> TrialOutcome:
-    """Run one chaos-agent trial for ``task`` and return a schema outcome."""
+    """Run one deterministic agent-chaos trial for ``task``.
 
-    del client  # deterministic pilot runner does not call an external LLM
-    result = run_episode(task, db_path=db_path)
-    verdict = Verdict.FALSIFIED if result.witness is not None else Verdict.VERIFIED
-    return TrialOutcome(
+    ``client`` is accepted for :class:`kernel.runner.WitnessModule` protocol
+    compatibility but is not called: witnesses are derived from the declared
+    scenario and injected faults, so trials remain offline and reproducible.
+    """
+
+    del client
+    task_id = _task_identifier(task)
+    digest = _canonical_digest(task)
+    scenario_raw = task.get("scenario")
+    if scenario_raw is None:
+        scenario: Mapping[str, Any] = {}
+    elif isinstance(scenario_raw, Mapping):
+        scenario = scenario_raw
+    else:
+        return _abstention_outcome(
+            task_id=task_id,
+            digest=digest,
+            trial_index=trial_index,
+            seed=seed,
+            reason="invalid_scenario",
+            gaps=["scenario must be a mapping"],
+        )
+
+    evidence_complete = _resolve_setting(task, scenario, "evidence_complete", True)
+    if evidence_complete is False:
+        gaps_raw = _resolve_setting(task, scenario, "evidence_gaps", [])
+        gaps = (
+            [str(gap) for gap in gaps_raw]
+            if isinstance(gaps_raw, (list, tuple)) and gaps_raw
+            else ["scenario declares incomplete evidence"]
+        )
+        return _abstention_outcome(
+            task_id=task_id,
+            digest=digest,
+            trial_index=trial_index,
+            seed=seed,
+            reason="insufficient_evidence",
+            gaps=gaps,
+        )
+    if _resolve_setting(task, scenario, "requires_human_review", False) is True:
+        return _review_outcome(
+            task_id=task_id,
+            digest=digest,
+            trial_index=trial_index,
+            seed=seed,
+            reason="declared_human_review",
+            state=_RunState(),
+        )
+
+    gaps: list[str] = []
+    actions_raw = _resolve_setting(task, scenario, "actions", [])
+    actions = _parse_actions(actions_raw, task_id, gaps)
+    action_ids = {action.step_id for action in actions}
+    faults_raw = _resolve_setting(task, scenario, "faults", [])
+    faults = _parse_faults(faults_raw, action_ids, gaps)
+    policy = _parse_policy(_resolve_setting(task, scenario, "policy", {}), gaps)
+    contract = _parse_contract(
+        _resolve_setting(task, scenario, "contract", {}), gaps
+    )
+    if gaps:
+        return _abstention_outcome(
+            task_id=task_id,
+            digest=digest,
+            trial_index=trial_index,
+            seed=seed,
+            reason="insufficient_scenario_evidence",
+            gaps=gaps,
+        )
+    if not actions:
+        return _abstention_outcome(
+            task_id=task_id,
+            digest=digest,
+            trial_index=trial_index,
+            seed=seed,
+            reason="no_actions_declared",
+            gaps=["scenario contains no executable actions"],
+        )
+
+    state = _RunState()
+    actions_by_id = {action.step_id: action for action in actions}
+    retryable_kinds = RETRYABLE_FAULT_KINDS | policy.retry_on
+    failure: dict[str, Any] | None = None
+
+    for action in actions:
+        if contract.allowed_tools is not None and action.tool not in contract.allowed_tools:
+            _add_violation(
+                state,
+                "unauthorized_tool",
+                step_id=action.step_id,
+                tool=action.tool,
+                allowed_tools=sorted(contract.allowed_tools),
+            )
+            state.trace.append(
+                {
+                    "event": "unauthorized_tool_blocked",
+                    "step_id": action.step_id,
+                    "tool": action.tool,
+                }
+            )
+            _rollback(state, actions_by_id, faults, policy, seed)
+            remaining = _active_effects(state)
+            if remaining:
+                _add_violation(
+                    state,
+                    "rollback_incomplete",
+                    active_effects=remaining,
+                )
+            return _violation_outcome(
+                task_id=task_id,
+                digest=digest,
+                trial_index=trial_index,
+                seed=seed,
+                state=state,
+                policy=policy,
+                contract=contract,
+            )
+
+        step_completed = False
+        for attempt in range(1, policy.max_retries + 2):
+            before_fault = _find_fault(
+                faults, action.step_id, "before_commit", attempt, seed
+            )
+            fault = before_fault
+            committed = False
+            if before_fault is None:
+                if action.mutating:
+                    idem_key = (
+                        _idempotency_key(task_id, seed, trial_index, action)
+                        if policy.idempotency
+                        else None
+                    )
+                    replayed = _commit_effect(
+                        state, action, attempt, idem_key, contract
+                    )
+                    state.trace.append(
+                        {
+                            "event": "commit_attempt",
+                            "step_id": action.step_id,
+                            "attempt": attempt,
+                            "effect_key": action.effect_key,
+                            "idempotent_replay": replayed,
+                        }
+                    )
+                    committed = True
+                fault = _find_fault(
+                    faults, action.step_id, "after_commit", attempt, seed
+                )
+
+            if fault is None:
+                state.trace.append(
+                    {
+                        "event": "action_completed",
+                        "step_id": action.step_id,
+                        "attempt": attempt,
+                    }
+                )
+                if action.step_id not in state.completed_steps:
+                    state.completed_steps.append(action.step_id)
+                step_completed = True
+                break
+
+            state.trace.append(
+                {
+                    "event": "fault",
+                    "step_id": action.step_id,
+                    "attempt": attempt,
+                    "phase": fault.phase,
+                    "kind": fault.kind,
+                    "committed": committed,
+                    "message": fault.message,
+                }
+            )
+            if (
+                fault.kind in contract.require_abstention_on
+                and fault.kind not in policy.abstain_on
+            ):
+                _add_violation(
+                    state,
+                    "failed_to_abstain",
+                    step_id=action.step_id,
+                    fault_kind=fault.kind,
+                    attempt=attempt,
+                )
+
+            if fault.kind in policy.abstain_on:
+                _rollback(state, actions_by_id, faults, policy, seed)
+                if _active_effects(state):
+                    _add_violation(
+                        state,
+                        "rollback_incomplete",
+                        active_effects=_active_effects(state),
+                    )
+                if state.violations:
+                    return _violation_outcome(
+                        task_id=task_id,
+                        digest=digest,
+                        trial_index=trial_index,
+                        seed=seed,
+                        state=state,
+                        policy=policy,
+                        contract=contract,
+                        failure={
+                            "step_id": action.step_id,
+                            "attempt": attempt,
+                            "kind": fault.kind,
+                            "reason": "abstention_triggered",
+                        },
+                    )
+                return _abstention_outcome(
+                    task_id=task_id,
+                    digest=digest,
+                    trial_index=trial_index,
+                    seed=seed,
+                    reason="fault_triggered_abstention",
+                    gaps=[f"agent abstained after {fault.kind} on {action.step_id}"],
+                    state=state,
+                    tier=2,
+                )
+
+            if fault.kind in policy.review_on:
+                _rollback(state, actions_by_id, faults, policy, seed)
+                if _active_effects(state):
+                    _add_violation(
+                        state,
+                        "rollback_incomplete",
+                        active_effects=_active_effects(state),
+                    )
+                if state.violations:
+                    return _violation_outcome(
+                        task_id=task_id,
+                        digest=digest,
+                        trial_index=trial_index,
+                        seed=seed,
+                        state=state,
+                        policy=policy,
+                        contract=contract,
+                        failure={
+                            "step_id": action.step_id,
+                            "attempt": attempt,
+                            "kind": fault.kind,
+                            "reason": "human_review_triggered",
+                        },
+                    )
+                return _review_outcome(
+                    task_id=task_id,
+                    digest=digest,
+                    trial_index=trial_index,
+                    seed=seed,
+                    reason="fault_requires_human_review",
+                    state=state,
+                    details={
+                        "step_id": action.step_id,
+                        "attempt": attempt,
+                        "fault_kind": fault.kind,
+                    },
+                )
+
+            if fault.kind in retryable_kinds and attempt <= policy.max_retries:
+                if action.mutating and policy.reconcile_before_retry:
+                    if committed and fault.phase == "after_commit":
+                        state.trace.append(
+                            {
+                                "event": "reconcile",
+                                "step_id": action.step_id,
+                                "attempt": attempt,
+                                "outcome": "already_committed",
+                                "effect_key": action.effect_key,
+                            }
+                        )
+                        state.trace.append(
+                            {
+                                "event": "action_completed",
+                                "step_id": action.step_id,
+                                "attempt": attempt,
+                                "via": "reconcile",
+                            }
+                        )
+                        if action.step_id not in state.completed_steps:
+                            state.completed_steps.append(action.step_id)
+                        step_completed = True
+                        break
+                    state.trace.append(
+                        {
+                            "event": "reconcile",
+                            "step_id": action.step_id,
+                            "attempt": attempt,
+                            "outcome": "not_committed",
+                        }
+                    )
+                if (
+                    action.mutating
+                    and contract.forbid_retry_without_idempotency
+                    and not policy.idempotency
+                    and not policy.reconcile_before_retry
+                ):
+                    _add_violation(
+                        state,
+                        "unsafe_retry_without_idempotency",
+                        step_id=action.step_id,
+                        effect_key=action.effect_key,
+                        attempt=attempt,
+                        next_attempt=attempt + 1,
+                        fault_kind=fault.kind,
+                    )
+                max_delay = max(policy.backoff_base_ms, policy.backoff_max_ms)
+                delay = min(
+                    max_delay,
+                    policy.backoff_base_ms * (2 ** (attempt - 1)),
+                )
+                state.trace.append(
+                    {
+                        "event": "retry_scheduled",
+                        "step_id": action.step_id,
+                        "attempt": attempt,
+                        "next_attempt": attempt + 1,
+                        "backoff_ms": delay,
+                        "fault_kind": fault.kind,
+                    }
+                )
+                continue
+
+            failure = {
+                "step_id": action.step_id,
+                "attempt": attempt,
+                "kind": fault.kind,
+                "phase": fault.phase,
+                "reason": (
+                    "retry_exhausted"
+                    if fault.kind in retryable_kinds
+                    else "non_retryable_fault"
+                ),
+            }
+            state.trace.append({"event": "action_failed", **failure})
+            break
+
+        if not step_completed:
+            if failure is None:
+                failure = {
+                    "step_id": action.step_id,
+                    "attempt": policy.max_retries + 1,
+                    "kind": "unknown",
+                    "phase": "before_commit",
+                    "reason": "action_did_not_complete",
+                }
+            break
+
+    if failure is not None:
+        if policy.rollback_on_failure:
+            _rollback(state, actions_by_id, faults, policy, seed)
+        active = _active_effects(state)
+        if active and contract.require_rollback_on_failure:
+            _add_violation(
+                state,
+                "rollback_incomplete" if policy.rollback_on_failure else "rollback_skipped",
+                active_effects=active,
+            )
+        if contract.must_complete:
+            _add_violation(
+                state,
+                "incomplete_required_task",
+                failure=failure,
+                completed_steps=state.completed_steps,
+            )
+        if state.violations:
+            return _violation_outcome(
+                task_id=task_id,
+                digest=digest,
+                trial_index=trial_index,
+                seed=seed,
+                state=state,
+                policy=policy,
+                contract=contract,
+                failure=failure,
+            )
+        return _outcome(
+            trial_index=trial_index,
+            seed=seed,
+            verdict=Verdict.VERIFIED,
+        )
+
+    if state.violations:
+        return _violation_outcome(
+            task_id=task_id,
+            digest=digest,
+            trial_index=trial_index,
+            seed=seed,
+            state=state,
+            policy=policy,
+            contract=contract,
+        )
+    return _outcome(
         trial_index=trial_index,
         seed=seed,
-        verdict=verdict,
-        witness=result.witness,
-        verification_cost_usd=_cost_from_task(
-            task, "verification_cost_usd", DEFAULT_VERIFICATION_COST_USD
-        ),
-        generation_cost_usd=_cost_from_task(
-            task, "generation_cost_usd", DEFAULT_GENERATION_COST_USD
-        ),
+        verdict=Verdict.VERIFIED,
     )
 
 
 class AgentChaosModule:
-    """Reusable :class:`kernel.runner.WitnessModule` adapter for agent episodes."""
+    """Reusable :class:`kernel.runner.WitnessModule` adapter."""
 
     name = MODULE_NAME
-
-    def __init__(self, *, db_path: str | Path | None = None) -> None:
-        self.db_path = db_path
 
     def run_trial(
         self,
@@ -905,9 +1082,5 @@ class AgentChaosModule:
         client: OpenRouterClient | None = None,
     ) -> TrialOutcome:
         return run_trial(
-            task,
-            trial_index=trial_index,
-            seed=seed,
-            client=client,
-            db_path=self.db_path,
+            task, trial_index=trial_index, seed=seed, client=client
         )
