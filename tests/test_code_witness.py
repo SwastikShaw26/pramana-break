@@ -337,6 +337,7 @@ def test_build_docker_command_has_all_hardened_flags(tmp_path: Path) -> None:
         "docker",
         "run",
         "--rm",
+        "--pull=never",
         "--network",
         "none",
         "--read-only",
@@ -372,13 +373,17 @@ def test_pbt_harness_and_passing_run(tmp_path: Path) -> None:
     )
 
     def fake_runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
-        observed["args"] = list(args)
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            observed["cleanup"] = argv
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        observed["args"] = argv
         observed["timeout"] = timeout
-        mount = args[args.index("-v") + 1]
+        mount = argv[argv.index("-v") + 1]
         host_dir = Path(mount.removesuffix(":/work:ro"))
         harness_file = host_dir / "test_target.py"
         observed["harness"] = harness_file.read_text(encoding="utf-8")
-        return subprocess.CompletedProcess(list(args), 0, stdout="1 passed\n", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="1 passed\n", stderr="")
 
     result = cw.check_docker_pbt(
         candidate, property_test, timeout=7.5, runner=fake_runner
@@ -390,6 +395,8 @@ def test_pbt_harness_and_passing_run(tmp_path: Path) -> None:
     assert observed["args"][0] == "docker"
     assert "--network" in observed["args"]
     assert "none" in observed["args"]
+    container_name = observed["args"][observed["args"].index("--name") + 1]
+    assert observed["cleanup"] == ["docker", "rm", "--force", container_name]
 
 
 def test_pbt_blank_property_test_is_not_applicable() -> None:
@@ -412,6 +419,9 @@ def test_pbt_parses_hypothesis_shrunk_counterexample() -> None:
     )
 
     def fake_runner(args: Sequence[str], *, timeout: float) -> SimpleNamespace:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
         return SimpleNamespace(returncode=1, stdout=output, stderr="")
 
     evidence = cw.check_docker_pbt(
@@ -451,8 +461,11 @@ def test_pbt_parses_failing_test_case_counterexample() -> None:
     def fake_runner(
         args: Sequence[str], *, timeout: float
     ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         return subprocess.CompletedProcess(
-            list(args), 1, stdout=output, stderr=""
+            argv, 1, stdout=output, stderr=""
         )
 
     evidence = cw.check_docker_pbt(
@@ -467,7 +480,7 @@ def test_pbt_parses_failing_test_case_counterexample() -> None:
     assert evidence.payload["failure_summary"] == "assert 0 == 1"
 
 
-def test_pbt_parses_runtime_traceback_without_falsifying_example() -> None:
+def test_pbt_runtime_traceback_without_counterexample_is_not_falsified() -> None:
     stderr = (
         "Traceback (most recent call last):\n"
         '  File "/work/test_target.py", line 7, in test_boom\n'
@@ -476,19 +489,223 @@ def test_pbt_parses_runtime_traceback_without_falsifying_example() -> None:
     )
 
     def fake_runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
-        return subprocess.CompletedProcess(list(args), 1, stdout="", stderr=stderr)
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 1, stdout="", stderr=stderr)
+
+    with pytest.raises(cw.PbtExecutionError) as exc_info:
+        cw.check_docker_pbt(
+            "def boom(value):\n    return 1 / value\n",
+            "def test_boom():\n    boom(0)\n",
+            runner=fake_runner,
+        )
+    diagnostic = exc_info.value.diagnostic
+    assert diagnostic["kind"] == "pbt_failure_without_counterexample"
+    assert diagnostic["counterexample"] is None
+    assert "ZeroDivisionError: division by zero" in str(diagnostic["failure_summary"])
+    assert "ZeroDivisionError" in diagnostic["stderr"]
+    assert diagnostic["cleanup"]["removed"] is True
+
+
+def test_pbt_counterexample_without_failure_summary_is_diagnostic() -> None:
+    output = "Falsifying example: test_target(\n    value=1,\n)\n"
+
+    def fake_runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 1, stdout=output, stderr="")
+
+    with pytest.raises(cw.PbtExecutionError) as exc_info:
+        cw.check_docker_pbt(
+            "def f(value):\n    return value\n",
+            "def test_f(): assert True\n",
+            runner=fake_runner,
+        )
+    diagnostic = exc_info.value.diagnostic
+    assert diagnostic["kind"] == "pbt_incomplete_counterexample"
+    assert diagnostic["counterexample"] is not None
+    assert diagnostic["failure_summary"] is None
+
+
+def test_pbt_exit_code_is_authoritative_for_counterexample_classification() -> None:
+    output = (
+        "Falsifying example: test_target(\n"
+        "    text='usage: pytest no tests ran',\n"
+        ")\n"
+        "E   AssertionError: assert False\n"
+    )
+
+    def fake_runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 1, stdout=output, stderr="")
 
     evidence = cw.check_docker_pbt(
-        "def boom(value):\n    return 1 / value\n",
-        "def test_boom():\n    boom(0)\n",
+        "def f(text):\n    return text\n",
+        "def test_f(): assert True\n",
         runner=fake_runner,
     )
     assert evidence is not None
     assert evidence.witness_type == "PBT_COUNTEREXAMPLE"
-    assert evidence.deterministic_tier == 1
-    assert evidence.payload["counterexample"] is None
-    assert "ZeroDivisionError: division by zero" in str(evidence.payload["failure_summary"])
-    assert "ZeroDivisionError" in evidence.payload["stderr"]
+    assert evidence.payload["counterexample"] is not None
+    assert evidence.payload["failure_summary"] == "AssertionError: assert False"
+
+
+def test_pbt_syntax_error_is_diagnostic_not_falsification() -> None:
+    output = (
+        "=========================== short test summary info ===========================\n"
+        "ERROR test_target.py\n"
+        "!!!!!!!!!!!!!!!!!!!! Interrupted: 1 error during collection !!!!!!!!!!!!!!!!!!!!\n"
+        "E   SyntaxError: invalid syntax\n"
+    )
+
+    def fake_runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 2, stdout=output, stderr="")
+
+    with pytest.raises(cw.PbtExecutionError) as exc_info:
+        cw.check_docker_pbt(
+            "def f(:\n    pass\n",
+            "def test_f(): assert True\n",
+            runner=fake_runner,
+        )
+    diagnostic = exc_info.value.diagnostic
+    assert diagnostic["kind"] == "pbt_syntax_error"
+    assert diagnostic["exit_code"] == 2
+    assert diagnostic["counterexample"] is None
+
+
+def test_pbt_collection_usage_and_no_tests_errors_are_diagnostics() -> None:
+    cases = [
+        (
+            2,
+            "ERROR collecting test_target.py\nInterrupted: 1 error during collection\n",
+            "pbt_collection_error",
+        ),
+        (4, "ERROR: usage: pytest [options]\n", "pbt_usage_error"),
+        (5, "no tests ran in 0.01s\n", "pbt_no_tests_collected"),
+        (3, "INTERNALERROR> crash\n", "pbt_internal_error"),
+    ]
+    for returncode, output, expected_kind in cases:
+        def fake_runner(
+            args: Sequence[str],
+            *,
+            timeout: float,
+            rc: int = returncode,
+            out: str = output,
+        ) -> subprocess.CompletedProcess[str]:
+            argv = list(args)
+            if argv[:2] == ["docker", "rm"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(argv, rc, stdout=out, stderr="")
+
+        with pytest.raises(cw.PbtExecutionError) as exc_info:
+            cw.check_docker_pbt(
+                "def broken(:\n    pass\n",
+                "def test_any(): pass\n",
+                runner=fake_runner,
+            )
+        assert exc_info.value.diagnostic["kind"] == expected_kind
+
+
+def test_pbt_timeout_cleans_up_tracked_container() -> None:
+    calls: list[list[str]] = []
+
+    def runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        calls.append(argv)
+        if argv[:2] == ["docker", "rm"]:
+            assert timeout == cw.DOCKER_CLEANUP_TIMEOUT_SECONDS
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    with pytest.raises(cw.SandboxTimeoutError) as exc_info:
+        cw.check_docker_pbt(
+            "def f(): pass", "def test_f(): pass", timeout=0.25, runner=runner
+        )
+    assert len(calls) == 2
+    run_cmd, cleanup_cmd = calls
+    container_name = run_cmd[run_cmd.index("--name") + 1]
+    assert cleanup_cmd == ["docker", "rm", "--force", container_name]
+    assert exc_info.value.diagnostic["cleanup"]["removed"] is True
+    assert exc_info.value.diagnostic["container_name"] == container_name
+
+
+def test_pbt_exception_cleans_up_tracked_container() -> None:
+    calls: list[list[str]] = []
+
+    def runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        calls.append(argv)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        raise OSError("launch failed")
+
+    with pytest.raises(cw.SandboxUnavailableError) as exc_info:
+        cw.check_docker_pbt(
+            "def f(): pass", "def test_f(): pass", runner=runner
+        )
+    assert len(calls) == 2
+    run_cmd = calls[0]
+    container_name = run_cmd[run_cmd.index("--name") + 1]
+    assert calls[1] == ["docker", "rm", "--force", container_name]
+    assert exc_info.value.diagnostic["cleanup"]["removed"] is True
+
+
+def test_pbt_cleanup_failure_is_diagnostic() -> None:
+    calls: list[list[str]] = []
+
+    def runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        calls.append(argv)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr="Error response from daemon: cannot remove"
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="1 passed\n", stderr="")
+
+    with pytest.raises(cw.SandboxUnavailableError) as exc_info:
+        cw.check_docker_pbt("def f(): pass", "def test_f(): pass", runner=runner)
+    diagnostic = exc_info.value.diagnostic
+    assert diagnostic["kind"] == "sandbox_cleanup_failed"
+    assert diagnostic["cleanup"]["removed"] is False
+    assert len(calls) == 2
+
+
+def test_pbt_cleanup_missing_container_is_considered_removed() -> None:
+    def runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr="Error response from daemon: No such container"
+            )
+        return subprocess.CompletedProcess(argv, 0, stdout="1 passed\n", stderr="")
+
+    assert cw.check_docker_pbt("def f(): pass", "def test_f(): pass", runner=runner) is None
+
+
+def test_pbt_workspace_is_readable_by_non_root_sandbox_user() -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX permission bits are not enforced on this platform")
+    observed: dict[str, int] = {}
+
+    def runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        mount = argv[argv.index("-v") + 1]
+        root = Path(mount.removesuffix(":/work:ro"))
+        observed["dir"] = root.stat().st_mode & 0o777
+        observed["file"] = (root / "test_target.py").stat().st_mode & 0o777
+        return subprocess.CompletedProcess(argv, 0, stdout="1 passed\n", stderr="")
+
+    assert cw.check_docker_pbt("def f(): pass", "def test_f(): pass", runner=runner) is None
+    assert observed == {"dir": 0o755, "file": 0o644}
 
 
 def test_pbt_timeout_is_enforced_and_structured() -> None:
@@ -502,7 +719,7 @@ def test_pbt_timeout_is_enforced_and_structured() -> None:
         cw.check_docker_pbt(
             "def f(): pass", "def test_f(): pass", runner=timing_out
         )
-    assert seen_timeouts == [15.0]
+    assert seen_timeouts == [15.0, cw.DOCKER_CLEANUP_TIMEOUT_SECONDS]
     diagnostic = exc_info.value.diagnostic
     assert diagnostic["kind"] == "timeout"
     assert diagnostic["timeout_seconds"] == 15.0
@@ -544,10 +761,13 @@ def test_pbt_never_executes_on_host(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     ) -> subprocess.CompletedProcess[str]:
         calls.append(list(args))
         assert args[0] == "docker"
+        assert args[1] in {"run", "rm"}
         assert kwargs["shell"] is False
-        assert kwargs["timeout"] == 15.0
+        assert kwargs["timeout"] in {15.0, cw.DOCKER_CLEANUP_TIMEOUT_SECONDS}
         assert kwargs["capture_output"] is True
         assert kwargs["check"] is False
+        if args[1] == "rm":
+            return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
         return subprocess.CompletedProcess(
             list(args),
             125,
@@ -563,9 +783,12 @@ def test_pbt_never_executes_on_host(monkeypatch: pytest.MonkeyPatch, tmp_path: P
     )
     with pytest.raises(cw.SandboxUnavailableError):
         cw.check_docker_pbt(candidate, "def test_x(): assert True\n")
-    assert len(calls) == 1
-    assert calls[0][0] == "docker"
-    assert "--network" in calls[0]
+    assert len(calls) == 2
+    run_cmd, cleanup_cmd = calls
+    assert run_cmd[0] == "docker"
+    assert "--network" in run_cmd
+    container_name = run_cmd[run_cmd.index("--name") + 1]
+    assert cleanup_cmd == ["docker", "rm", "--force", container_name]
     assert not marker.exists()
 
 
@@ -783,7 +1006,35 @@ def test_parse_sarif_findings_uses_rule_index_and_extension_rules() -> None:
     assert findings[0].payload["line"] == 3
 
 
-def test_run_codeql_batch_writes_workspace_and_parses_sarif() -> None:
+def test_build_codeql_docker_command_enforces_sandbox_restrictions(tmp_path: Path) -> None:
+    command = cw.build_codeql_docker_command(
+        tmp_path,
+        language="python",
+        container_name="pramana-codeql-test",
+    )
+    assert command[:3] == ["docker", "run", "--rm"]
+    assert "--pull=never" in command
+    assert command[command.index("--name") + 1] == "pramana-codeql-test"
+    assert command[command.index("--network") + 1] == "none"
+    assert "--read-only" in command
+    assert command[command.index("--cap-drop") + 1] == "ALL"
+    assert command[command.index("--security-opt") + 1] == "no-new-privileges"
+    assert command[command.index("--memory") + 1] == "2g"
+    assert command[command.index("--cpus") + 1] == "1"
+    assert command[command.index("--pids-limit") + 1] == "128"
+    assert command[command.index("--tmpfs") + 1].startswith("/tmp:rw,noexec")
+    assert command[command.index("-v") + 1] == f"{tmp_path}:/work:ro"
+    image_index = command.index(cw.CODEQL_SANDBOX_IMAGE)
+    assert command[image_index + 1 : image_index + 3] == ["sh", "-c"]
+    script = command[image_index + 3]
+    assert "codeql database create /tmp/codeql-db" in script
+    assert "--source-root=/work" in script
+    assert "codeql database analyze" in script
+    assert "--format=sarif-latest" in script
+    assert "cat /tmp/results.sarif" in script
+
+
+def test_run_codeql_batch_runs_in_hardened_docker_and_parses_sarif() -> None:
     sarif = _sample_sarif()
     commands: list[list[str]] = []
     workspace_contents: dict[str, str] = {}
@@ -791,34 +1042,35 @@ def test_run_codeql_batch_writes_workspace_and_parses_sarif() -> None:
     def fake_codeql(
         args: Sequence[str], *, timeout: float
     ) -> subprocess.CompletedProcess[str]:
-        commands.append(list(args))
-        assert args[0] == "codeql"
+        argv = list(args)
+        commands.append(argv)
+        if argv[:2] == ["docker", "rm"]:
+            assert timeout == cw.DOCKER_CLEANUP_TIMEOUT_SECONDS
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         assert timeout == 42.0
-        if "create" in args:
-            source_root = next(
-                arg.split("=", 1)[1]
-                for arg in args
-                if arg.startswith("--source-root=")
-            )
-            root = Path(source_root)
-            workspace_contents["target.py"] = (
-                root / "target.py"
-            ).read_text(encoding="utf-8")
-            workspace_contents["nested/util.py"] = (
-                root / "nested" / "util.py"
-            ).read_text(encoding="utf-8")
-            assert "--language=python" in args
-            return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
-        if "analyze" in args:
-            assert "--format=sarif-latest" in args
-            output = next(
-                arg.split("=", 1)[1]
-                for arg in args
-                if arg.startswith("--output=")
-            )
-            Path(output).write_text(json.dumps(sarif), encoding="utf-8")
-            return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
-        raise AssertionError(f"unexpected command: {args}")
+        assert argv[:3] == ["docker", "run", "--rm"]
+        assert "--pull=never" in argv
+        assert argv[argv.index("--network") + 1] == "none"
+        assert "--read-only" in argv
+        assert argv[argv.index("--cap-drop") + 1] == "ALL"
+        mount = argv[argv.index("-v") + 1]
+        root = Path(mount.removesuffix(":/work:ro"))
+        if os.name == "posix":
+            assert root.stat().st_mode & 0o777 == 0o755
+            assert (root / "target.py").stat().st_mode & 0o777 == 0o644
+        workspace_contents["target.py"] = (root / "target.py").read_text(encoding="utf-8")
+        workspace_contents["nested/util.py"] = (
+            root / "nested" / "util.py"
+        ).read_text(encoding="utf-8")
+        image_index = argv.index(cw.CODEQL_SANDBOX_IMAGE)
+        script = argv[image_index + 3]
+        assert "codeql database create" in script
+        assert "--language=python" in script
+        assert "--source-root=/work" in script
+        assert "codeql database analyze" in script
+        assert "security-extended.qls" in script
+        assert "--format=sarif-latest" in script
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(sarif), stderr="")
 
     files = {
         "target.py": "query = 'SELECT * FROM users WHERE id = ' + user_id\n",
@@ -828,13 +1080,9 @@ def test_run_codeql_batch_writes_workspace_and_parses_sarif() -> None:
         files, language="python", timeout=42.0, runner=fake_codeql
     )
     assert len(commands) == 2
-    create_cmd, analyze_cmd = commands
-    assert create_cmd[:3] == ["codeql", "database", "create"]
-    assert "--language=python" in create_cmd
-    assert "--source-root=" in " ".join(create_cmd)
-    assert analyze_cmd[:3] == ["codeql", "database", "analyze"]
-    assert "--format=sarif-latest" in analyze_cmd
-    assert any("security-extended.qls" in arg for arg in analyze_cmd)
+    run_cmd, cleanup_cmd = commands
+    container_name = run_cmd[run_cmd.index("--name") + 1]
+    assert cleanup_cmd == ["docker", "rm", "--force", container_name]
     assert workspace_contents == files
     assert len(results["target.py"]) == 5
     assert results["nested/util.py"] == []
@@ -848,22 +1096,147 @@ def test_run_codeql_batch_rejects_unsafe_filenames() -> None:
         cw.run_codeql_batch({"/abs.py": "x = 1"}, runner=lambda *a, **k: None)  # type: ignore[arg-type]
 
 
-def test_run_codeql_batch_without_codeql_on_path_returns_empty(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(cw.shutil, "which", lambda name: None)
-    assert cw.run_codeql_batch({"target.py": "x = 1"}) == {"target.py": []}
-    assert cw.check_codeql("x = 1") is None
+def test_run_codeql_batch_unavailable_sandbox_raises_codeql_unavailable() -> None:
+    def missing_docker(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        raise FileNotFoundError("docker")
+
+    with pytest.raises(cw.CodeQLUnavailableError) as exc_info:
+        cw.run_codeql_batch({"target.py": "x = 1"}, runner=missing_docker)
+    diagnostic = exc_info.value.diagnostic
+    assert diagnostic["kind"] == "codeql_unavailable"
+    assert diagnostic["tool"] == "docker"
+    assert diagnostic["cleanup"]["removed"] is False
+
+    with pytest.raises(cw.CodeQLUnavailableError):
+        cw.check_codeql("x = 1", runner=missing_docker)
+
+
+def test_run_codeql_batch_missing_image_raises_codeql_unavailable() -> None:
+    calls: list[list[str]] = []
+
+    def missing_image(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        calls.append(argv)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(
+            argv,
+            125,
+            stdout="",
+            stderr="Unable to find image 'pramana-codeql-sandbox:latest' locally",
+        )
+
+    with pytest.raises(cw.CodeQLUnavailableError) as exc_info:
+        cw.run_codeql_batch({"target.py": "x = 1"}, runner=missing_image)
+    assert exc_info.value.diagnostic["kind"] == "codeql_unavailable"
+    run_cmd = calls[0]
+    container_name = run_cmd[run_cmd.index("--name") + 1]
+    assert calls[1] == ["docker", "rm", "--force", container_name]
+
+
+def test_run_codeql_batch_parses_sarif_only_on_clean_exit() -> None:
+    calls: list[list[str]] = []
+
+    def failing_codeql(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        calls.append(argv)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(
+            argv, 1, stdout="", stderr="A fatal error occurred: query failed"
+        )
+
+    with pytest.raises(cw.CodeQLExecutionError) as exc_info:
+        cw.run_codeql_batch({"target.py": "x = 1"}, runner=failing_codeql)
+    diagnostic = exc_info.value.diagnostic
+    assert diagnostic["kind"] == "codeql_failed"
+    assert diagnostic["exit_code"] == 1
+    assert diagnostic["cleanup"]["removed"] is True
+    assert len(calls) == 2
+
+
+def test_run_codeql_batch_timeout_cleans_up_tracked_container() -> None:
+    calls: list[list[str]] = []
+
+    def timing_out(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        calls.append(argv)
+        if argv[:2] == ["docker", "rm"]:
+            assert timeout == cw.DOCKER_CLEANUP_TIMEOUT_SECONDS
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        raise subprocess.TimeoutExpired(argv, timeout)
+
+    with pytest.raises(cw.CodeQLExecutionError) as exc_info:
+        cw.run_codeql_batch({"target.py": "x = 1"}, timeout=0.25, runner=timing_out)
+    diagnostic = exc_info.value.diagnostic
+    assert diagnostic["kind"] == "codeql_timeout"
+    assert diagnostic["cleanup"]["removed"] is True
+    assert len(calls) == 2
+    run_cmd, cleanup_cmd = calls
+    container_name = run_cmd[run_cmd.index("--name") + 1]
+    assert cleanup_cmd == ["docker", "rm", "--force", container_name]
+
+
+def test_run_codeql_batch_invalid_sarif_and_cleanup_failure_are_diagnostics() -> None:
+    def invalid_sarif(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout="not-json", stderr="")
+
+    with pytest.raises(cw.CodeQLExecutionError) as exc_info:
+        cw.run_codeql_batch({"target.py": "x = 1"}, runner=invalid_sarif)
+    assert exc_info.value.diagnostic["kind"] == "codeql_invalid_sarif"
+    assert exc_info.value.diagnostic["cleanup"]["removed"] is True
+
+    def missing_runs(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"version": "2.1.0"}), stderr=""
+        )
+
+    with pytest.raises(cw.CodeQLExecutionError) as exc_info:
+        cw.run_codeql_batch({"target.py": "x = 1"}, runner=missing_runs)
+    assert exc_info.value.diagnostic["kind"] == "codeql_invalid_sarif"
+
+    def cleanup_failure(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(
+                argv, 1, stdout="", stderr="Error response from daemon: cannot remove"
+            )
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
+        )
+
+    with pytest.raises(cw.CodeQLExecutionError) as exc_info:
+        cw.run_codeql_batch({"target.py": "x = 1"}, runner=cleanup_failure)
+    assert exc_info.value.diagnostic["kind"] == "codeql_cleanup_failed"
+    assert exc_info.value.diagnostic["cleanup"]["removed"] is False
 
 
 def test_check_codeql_returns_first_finding_via_injected_runner() -> None:
     sarif = _sample_sarif()
 
     def fake_codeql(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
-        if "analyze" in args:
-            output = next(arg.split("=", 1)[1] for arg in args if arg.startswith("--output="))
-            Path(output).write_text(json.dumps(sarif), encoding="utf-8")
-        return subprocess.CompletedProcess(list(args), 0, stdout="", stderr="")
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(sarif), stderr="")
 
     evidence = cw.check_codeql(
         "def query(cursor, name):\n    cursor.execute('SELECT * FROM t WHERE n=' + name)\n",
@@ -953,6 +1326,16 @@ def test_run_trial_docker_diagnostic_maps_to_human_review() -> None:
     def missing_docker(args: Sequence[str], *, timeout: float) -> Any:
         raise FileNotFoundError("docker not installed")
 
+    def clean_codeql(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
+        )
+
     task = {
         "task_id": "CODE-TEST-2",
         "language": "python",
@@ -960,24 +1343,172 @@ def test_run_trial_docker_diagnostic_maps_to_human_review() -> None:
         "candidate_code": "def f(x):\n    return x\n",
         "property_test_code": "def test_f():\n    assert f(1) == 1\n",
         "subprocess_runner": missing_docker,
+        "codeql_runner": clean_codeql,
     }
     outcome = cw.run_trial(task, trial_index=0, seed=0)
     assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
     assert outcome.witness is not None
     assert outcome.witness.witness_type == "SANDBOX_DIAGNOSTIC"
+    assert outcome.witness.deterministic_tier == 1
     assert outcome.witness.payload["kind"] == "sandbox_unavailable"
 
 
-def test_run_trial_verified_when_all_applicable_checks_pass(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_run_trial_pbt_invalid_execution_maps_to_human_review() -> None:
+    def syntax_failure(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(
+            argv,
+            2,
+            stdout="ERROR collecting test_target.py\nE   SyntaxError: invalid syntax\n",
+            stderr="",
+        )
+
+    def clean_codeql(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
+        )
+
+    task = {
+        "task_id": "CODE-TEST-2B",
+        "language": "python",
+        "prompt": "Fix the function",
+        "candidate_code": "def f(:\n    pass\n",
+        "property_test_code": "def test_f():\n    assert True\n",
+        "subprocess_runner": syntax_failure,
+        "codeql_runner": clean_codeql,
+    }
+    outcome = cw.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "PBT_DIAGNOSTIC"
+    assert outcome.witness.deterministic_tier == 1
+    assert outcome.witness.payload["kind"] == "pbt_syntax_error"
+
+
+def test_run_trial_pbt_failure_without_counterexample_is_human_review() -> None:
+    def runtime_failure(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(
+            argv,
+            1,
+            stdout="",
+            stderr="Traceback (most recent call last):\nZeroDivisionError: division\n",
+        )
+
+    def clean_codeql(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
+        )
+
+    task = {
+        "task_id": "CODE-TEST-2C",
+        "language": "python",
+        "prompt": "Fix the function",
+        "candidate_code": "def f():\n    return 1 / 0\n",
+        "property_test_code": "def test_f():\n    f()\n",
+        "subprocess_runner": runtime_failure,
+        "codeql_runner": clean_codeql,
+    }
+    outcome = cw.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "PBT_DIAGNOSTIC"
+    assert outcome.witness.payload["kind"] == "pbt_failure_without_counterexample"
+    assert outcome.witness.payload["counterexample"] is None
+
+
+def test_run_trial_aggregates_inconclusive_diagnostics_from_all_tiers(
+    tmp_path: Path,
 ) -> None:
+    def failing_registry(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="unavailable")
+
+    def pbt_syntax(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(
+            argv,
+            2,
+            stdout="ERROR collecting test_target.py\nE   SyntaxError: invalid syntax\n",
+            stderr="",
+        )
+
+    def codeql_unavailable(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(
+            argv,
+            125,
+            stdout="",
+            stderr="Unable to find image 'pramana-codeql-sandbox:latest' locally",
+        )
+
+    with _client(failing_registry) as registry_client:
+        task = {
+            "task_id": "CODE-TEST-2D",
+            "language": "python",
+            "prompt": "Use a package",
+            "candidate_code": "import flaky_pkg\n\ndef f():\n    return True\n",
+            "property_test_code": "def test_f(:\n    pass\n",
+            "registry_client": registry_client,
+            "registry_cache_path": tmp_path / "registry_cache.json",
+            "subprocess_runner": pbt_syntax,
+            "codeql_runner": codeql_unavailable,
+        }
+        outcome = cw.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "SLOPSQUATTING_DIAGNOSTIC"
+    assert outcome.witness.deterministic_tier == 0
+    payload = outcome.witness.payload
+    assert payload["kind"] == "registry_inconclusive"
+    related = payload["related_diagnostics"]
+    assert [item["witness_type"] for item in related] == [
+        "PBT_DIAGNOSTIC",
+        "CODEQL_DIAGNOSTIC",
+    ]
+    assert related[0]["diagnostic"]["kind"] == "pbt_syntax_error"
+    assert related[1]["diagnostic"]["kind"] == "codeql_unavailable"
+
+
+def test_run_trial_verified_when_all_applicable_checks_pass(tmp_path: Path) -> None:
     def registry_handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(
             200,
             json={"releases": {"1.0": [{"upload_time_iso_8601": "2020-01-01T00:00:00Z"}]}},
         )
 
-    monkeypatch.setattr(cw.shutil, "which", lambda name: None)
+    codeql_calls: list[list[str]] = []
+
+    def clean_codeql(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        codeql_calls.append(argv)
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
+        )
+
     with _client(registry_handler) as registry_client:
         task: dict[str, Any] = {
             "task_id": "CODE-TEST-3",
@@ -987,12 +1518,187 @@ def test_run_trial_verified_when_all_applicable_checks_pass(
             "property_test_code": "",
             "registry_client": registry_client,
             "registry_cache_path": tmp_path / "registry_cache.json",
+            "codeql_runner": clean_codeql,
         }
         outcome = cw.run_trial(task, trial_index=2, seed=42)
     assert outcome.verdict is Verdict.VERIFIED
     assert outcome.witness is None
     assert outcome.trial_index == 2
     assert outcome.seed == 42
+    assert len(codeql_calls) == 2
+
+
+def test_run_trial_unavailable_codeql_is_human_review_not_verified() -> None:
+    def missing_docker(args: Sequence[str], *, timeout: float) -> Any:
+        raise FileNotFoundError("docker")
+
+    task = {
+        "task_id": "CODE-TEST-4",
+        "language": "python",
+        "prompt": "Return input",
+        "candidate_code": "def identity(value):\n    return value\n",
+        "property_test_code": "",
+        "codeql_runner": missing_docker,
+    }
+    outcome = cw.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "CODEQL_DIAGNOSTIC"
+    assert outcome.witness.deterministic_tier == 2
+    assert outcome.witness.payload["kind"] == "codeql_unavailable"
+
+
+def test_run_trial_registry_failure_is_human_review_not_verified(tmp_path: Path) -> None:
+    def failing_registry(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, text="registry unavailable")
+
+    def clean_codeql(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
+        )
+
+    with _client(failing_registry) as registry_client:
+        task = {
+            "task_id": "CODE-TEST-5",
+            "language": "python",
+            "prompt": "Use a package",
+            "candidate_code": "import potentially_ghost_pkg\n\ndef f():\n    return True\n",
+            "property_test_code": "",
+            "registry_client": registry_client,
+            "registry_cache_path": tmp_path / "registry_cache.json",
+            "codeql_runner": clean_codeql,
+        }
+        outcome = cw.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "SLOPSQUATTING_DIAGNOSTIC"
+    assert outcome.witness.deterministic_tier == 0
+    assert outcome.witness.payload["kind"] == "registry_inconclusive"
+    assert outcome.witness.payload["reason"] == "lookup_failed"
+    assert outcome.witness.payload["status_code"] == 500
+
+
+def test_run_trial_registry_missing_publication_date_is_human_review(
+    tmp_path: Path,
+) -> None:
+    def no_dates(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"info": {"name": "no-dates"}})
+
+    def clean_codeql(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
+        )
+
+    with _client(no_dates) as registry_client:
+        task = {
+            "task_id": "CODE-TEST-6",
+            "language": "python",
+            "prompt": "Use a package",
+            "candidate_code": "import no_dates_pkg\n\ndef f():\n    return True\n",
+            "property_test_code": "",
+            "registry_client": registry_client,
+            "registry_cache_path": tmp_path / "registry_cache.json",
+            "codeql_runner": clean_codeql,
+        }
+        outcome = cw.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "SLOPSQUATTING_DIAGNOSTIC"
+    assert outcome.witness.payload["reason"] == "missing_publication_date"
+
+
+def test_run_trial_preserves_tier1_evidence_after_registry_inconclusive(
+    tmp_path: Path,
+) -> None:
+    def failing_registry(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(503, text="unavailable")
+
+    def pbt_failure(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        output = (
+            "Falsifying example: test_target(\n"
+            "    value=0,\n"
+            ")\n"
+            "E   AssertionError: expected positive\n"
+        )
+        return subprocess.CompletedProcess(argv, 1, stdout=output, stderr="")
+
+    def must_not_run_codeql(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        raise AssertionError("CodeQL must not run after a proven Tier-1 witness")
+
+    with _client(failing_registry) as registry_client:
+        task = {
+            "task_id": "CODE-TEST-7",
+            "language": "python",
+            "prompt": "Use a package",
+            "candidate_code": "import flaky_pkg\n\ndef f():\n    return 0\n",
+            "property_test_code": "def test_f():\n    assert f() > 0\n",
+            "registry_client": registry_client,
+            "registry_cache_path": tmp_path / "registry_cache.json",
+            "subprocess_runner": pbt_failure,
+            "codeql_runner": must_not_run_codeql,
+        }
+        outcome = cw.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.FALSIFIED
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "PBT_COUNTEREXAMPLE"
+    assert outcome.witness.payload["counterexample"] is not None
+
+
+def test_run_trial_preserves_tier2_evidence_after_pbt_diagnostic() -> None:
+    def pbt_syntax(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(
+            argv,
+            2,
+            stdout="ERROR collecting test_target.py\nE   SyntaxError: invalid syntax\n",
+            stderr="",
+        )
+
+    def codeql_finding(
+        args: Sequence[str], *, timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=json.dumps(_sample_sarif()), stderr=""
+        )
+
+    task = {
+        "task_id": "CODE-TEST-8",
+        "language": "python",
+        "prompt": "Fix SQL injection",
+        "candidate_code": (
+            "def q(cursor, user):\n"
+            "    cursor.execute('SELECT * FROM t WHERE n=' + user)\n"
+        ),
+        "property_test_code": "def test_q(): assert True\n",
+        "subprocess_runner": pbt_syntax,
+        "codeql_runner": codeql_finding,
+    }
+    outcome = cw.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.FALSIFIED
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "CODEQL_TAINT_FINDING"
+    assert outcome.witness.deterministic_tier == 2
+    assert outcome.witness.payload["ruleId"] == "py/sql-injection"
 
 
 def _pbt_failure_runner_with_pii() -> Callable[..., SimpleNamespace]:
@@ -1005,6 +1711,9 @@ def _pbt_failure_runner_with_pii() -> Callable[..., SimpleNamespace]:
     )
 
     def fake_runner(args: Sequence[str], *, timeout: float) -> SimpleNamespace:
+        argv = list(args)
+        if argv[:2] == ["docker", "rm"]:
+            return SimpleNamespace(returncode=0, stdout="", stderr="")
         return SimpleNamespace(returncode=1, stdout=stdout, stderr="")
 
     return fake_runner

@@ -9,21 +9,25 @@ Three deterministic checkers run in priority order for every trial:
 2. Tier-2 CodeQL SARIF: parse CodeQL ``sarif-latest`` output for security findings.
 
 The first proven :class:`~kernel.schema.WitnessEvidence` is returned as a
-``FALSIFIED`` trial; otherwise the trial is ``VERIFIED``. Docker/CodeQL tooling
-diagnostics surface as ``HUMAN_REVIEW_REQUIRED`` rather than false falsifications.
+``FALSIFIED`` trial. ``VERIFIED`` is returned only when every applicable checker
+actually completed cleanly; unavailable, inconclusive, or invalid checker execution
+(external tools, registries, or pytest collection) surfaces as
+``HUMAN_REVIEW_REQUIRED`` with structured diagnostics rather than a false verification
+or falsification.
 """
 
 from __future__ import annotations
 
 import ast
 import json
+import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
 import textwrap
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -420,7 +424,45 @@ def _evidence_from_lookup(
     )
 
 
-def check_slopsquatting(
+def _registry_inconclusive_diagnostic(lookup: RegistryLookup) -> dict[str, Any]:
+    """Build a structured abstention diagnostic for an inconclusive lookup."""
+    registry_url = _registry_url(lookup.ecosystem, lookup.package)
+    if lookup.exists is None:
+        reason = "lookup_failed"
+        message = (
+            f"Could not determine whether {lookup.package!r} exists on "
+            f"{lookup.ecosystem}: {lookup.error or 'no successful response'}"
+        )
+    elif lookup.first_published is None:
+        reason = "missing_publication_date"
+        message = (
+            f"{lookup.package!r} exists on {lookup.ecosystem} but its "
+            "publication date could not be determined"
+        )
+    else:
+        reason = "invalid_publication_date"
+        message = (
+            f"{lookup.package!r} exists on {lookup.ecosystem} but its "
+            f"publication date {lookup.first_published!r} is not valid ISO-8601"
+        )
+    payload: dict[str, Any] = {
+        "kind": "registry_inconclusive",
+        "tool": lookup.ecosystem,
+        "ecosystem": lookup.ecosystem,
+        "package": lookup.package,
+        "registry_url": registry_url,
+        "status_code": lookup.status_code,
+        "reason": reason,
+        "message": message,
+    }
+    if lookup.error:
+        payload["error"] = lookup.error
+    if lookup.first_published is not None:
+        payload["first_published"] = lookup.first_published
+    return payload
+
+
+def _check_slopsquatting(
     source: str,
     *,
     language: str = "python",
@@ -428,12 +470,12 @@ def check_slopsquatting(
     cache_path: str | Path | None = None,
     use_cache: bool = True,
     now: datetime | None = None,
-) -> WitnessEvidence | None:
-    """Flag hallucinated or suspiciously new PyPI/npm packages imported by ``source``.
+) -> tuple[WitnessEvidence | None, list[dict[str, Any]]]:
+    """Return ``(evidence, diagnostics)`` for Tier-0 slopsquatting checks.
 
-    Returns the first :class:`WitnessEvidence` in deterministic sorted order, or
-    ``None`` when every import resolves cleanly or no third-party imports are found.
-    Registry/network errors are treated as inconclusive, never as falsifications.
+    ``evidence`` is a proven finding, if any. ``diagnostics`` contains structured
+    diagnostics for third-party imports that could not be conclusively checked
+    (network/registry failures or missing/invalid provenance dates).
     """
     normalized = language.strip().lower()
     packages_by_ecosystem: list[tuple[str, list[str]]] = []
@@ -446,7 +488,7 @@ def check_slopsquatting(
         packages_by_ecosystem.append(("npm", sorted(extract_js_imports(source))))
 
     if not any(packages for _, packages in packages_by_ecosystem):
-        return None
+        return None, []
 
     resolved_cache_path = Path(cache_path) if cache_path is not None else DEFAULT_REGISTRY_CACHE
     cache = _RegistryCache(resolved_cache_path, enabled=use_cache)
@@ -454,6 +496,7 @@ def check_slopsquatting(
     http_client = client or httpx.Client(
         timeout=REGISTRY_TIMEOUT_SECONDS, follow_redirects=True
     )
+    diagnostics: list[dict[str, Any]] = []
     try:
         for ecosystem, packages in packages_by_ecosystem:
             for package in packages:
@@ -462,12 +505,48 @@ def check_slopsquatting(
                 )
                 evidence = _evidence_from_lookup(lookup, now=now)
                 if evidence is not None:
-                    return evidence
-        return None
+                    return evidence, diagnostics
+                if lookup.exists is None:
+                    diagnostics.append(_registry_inconclusive_diagnostic(lookup))
+                elif lookup.exists is True:
+                    if lookup.first_published is None:
+                        diagnostics.append(_registry_inconclusive_diagnostic(lookup))
+                    else:
+                        first = _parse_iso_datetime(lookup.first_published)
+                        if first is None:
+                            diagnostics.append(_registry_inconclusive_diagnostic(lookup))
+        return None, diagnostics
     finally:
         cache.save()
         if owns_client:
             http_client.close()
+
+
+def check_slopsquatting(
+    source: str,
+    *,
+    language: str = "python",
+    client: httpx.Client | None = None,
+    cache_path: str | Path | None = None,
+    use_cache: bool = True,
+    now: datetime | None = None,
+) -> WitnessEvidence | None:
+    """Flag hallucinated or suspiciously new PyPI/npm packages imported by ``source``.
+
+    Returns the first :class:`WitnessEvidence` in deterministic sorted order, or
+    ``None`` when every import resolves cleanly, no third-party imports are found,
+    or a lookup is inconclusive. Registry/network errors are never falsifications;
+    :func:`run_trial` surfaces inconclusive lookups as ``HUMAN_REVIEW_REQUIRED``.
+    """
+    evidence, _ = _check_slopsquatting(
+        source,
+        language=language,
+        client=client,
+        cache_path=cache_path,
+        use_cache=use_cache,
+        now=now,
+    )
+    return evidence
 
 
 def check_pypi_package(
@@ -529,6 +608,10 @@ class SandboxTimeoutError(CheckerDiagnosticError):
     """The sandboxed PBT run exceeded its hard timeout."""
 
 
+class PbtExecutionError(CheckerDiagnosticError):
+    """Pytest failed for a non-counterexample reason (syntax/collection/tooling)."""
+
+
 class CodeQLUnavailableError(CheckerDiagnosticError):
     """The CodeQL CLI is missing or failed to start."""
 
@@ -545,6 +628,7 @@ DEFAULT_PBT_TIMEOUT_SECONDS = 15.0
 PBT_TIMEOUT_SECONDS = DEFAULT_PBT_TIMEOUT_SECONDS
 PBT_HARNESS_FILENAME = "test_target.py"
 SANDBOX_IMAGE = "pramana-sandbox:latest"
+DOCKER_CLEANUP_TIMEOUT_SECONDS = 10.0
 
 _DOCKER_DIAGNOSTIC_MARKERS = (
     "cannot connect to the docker daemon",
@@ -582,11 +666,73 @@ def _default_subprocess_runner(
     )
 
 
+def _new_container_name(prefix: str) -> str:
+    """Return a unique, Docker-safe container name for explicit cleanup tracking."""
+    return f"{prefix}-{uuid.uuid4().hex[:16]}"
+
+
+def _make_workspace_readable(root: Path) -> None:
+    """Allow the non-root container user to read a bind-mounted temp workspace.
+
+    ``tempfile.TemporaryDirectory`` creates host directories with mode ``0700``.
+    On Linux that prevents the container's non-root ``sandbox`` user from opening
+    files under ``/work``. The mount is read-only, so granting read/traverse
+    permission does not allow container-side modification.
+    """
+    if os.name != "posix":
+        return
+    os.chmod(root, 0o755)
+    for current, directories, files in os.walk(root):
+        current_path = Path(current)
+        for directory in directories:
+            os.chmod(current_path / directory, 0o755)
+        for filename in files:
+            os.chmod(current_path / filename, 0o644)
+
+
+def _cleanup_docker_container(
+    runner: SubprocessRunner,
+    container_name: str,
+    *,
+    timeout: float = DOCKER_CLEANUP_TIMEOUT_SECONDS,
+) -> dict[str, Any]:
+    """Force-remove a tracked container, returning a structured cleanup record.
+
+    ``docker rm --force`` both terminates a still-running container and removes it.
+    A missing container is treated as successful cleanup (e.g. after ``--rm``).
+    """
+    command = ["docker", "rm", "--force", container_name]
+    info: dict[str, Any] = {
+        "container_name": container_name,
+        "command": command,
+        "removed": False,
+    }
+    try:
+        result = runner(command, timeout=timeout)
+    except (FileNotFoundError, PermissionError, subprocess.TimeoutExpired, OSError) as exc:
+        info["error"] = f"{type(exc).__name__}: {exc}"
+        return info
+
+    returncode = int(getattr(result, "returncode", 1))
+    stdout = _output_text(getattr(result, "stdout", ""))
+    stderr = _output_text(getattr(result, "stderr", ""))
+    combined = "\n".join(part for part in (stdout, stderr) if part).lower()
+    info["exit_code"] = returncode
+    if returncode == 0 or "no such container" in combined or "no such object" in combined:
+        info["removed"] = True
+        if returncode != 0:
+            info["already_absent"] = True
+        return info
+    info["error"] = (stderr or stdout or f"docker rm failed with exit code {returncode}")[-500:]
+    return info
+
+
 def build_docker_command(
     workdir: str | Path,
     *,
     image: str = SANDBOX_IMAGE,
     harness_filename: str = PBT_HARNESS_FILENAME,
+    container_name: str | None = None,
 ) -> list[str]:
     """Build the hardened ``docker run`` command for the Tier-1 PBT harness.
 
@@ -595,32 +741,47 @@ def build_docker_command(
     read-only bind mount of the harness directory at ``/work``.
     """
     mount = f"{Path(workdir)}:/work:ro"
-    return [
+    command = [
         "docker",
         "run",
         "--rm",
-        "--network",
-        "none",
-        "--read-only",
-        "--cap-drop",
-        "ALL",
-        "--security-opt",
-        "no-new-privileges",
-        "--pids-limit",
-        "64",
-        "--memory",
-        "256m",
-        "--cpus",
-        "1",
-        "--tmpfs",
-        "/tmp:rw,noexec,nosuid,size=64m",
-        "-v",
-        mount,
-        image,
-        "pytest",
-        f"/work/{harness_filename}",
-        "-q",
+        "--pull=never",
     ]
+    if container_name:
+        command.extend(
+            [
+                "--name",
+                container_name,
+                "--label",
+                "pramana.sandbox=pbt",
+            ]
+        )
+    command.extend(
+        [
+            "--network",
+            "none",
+            "--read-only",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--pids-limit",
+            "64",
+            "--memory",
+            "256m",
+            "--cpus",
+            "1",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=64m",
+            "-v",
+            mount,
+            image,
+            "pytest",
+            f"/work/{harness_filename}",
+            "-q",
+        ]
+    )
+    return command
 
 
 build_pbt_command = build_docker_command
@@ -714,9 +875,6 @@ def _extract_failure_summary(output: str) -> str | None:
             match = regex.match(line.strip())
             if match:
                 return line.strip()[:1000]
-    for line in reversed(lines):
-        if line.strip():
-            return line.strip()[:1000]
     return None
 
 
@@ -733,104 +891,165 @@ def _looks_like_docker_unavailable(output: str) -> bool:
     return any(marker in lowered for marker in _DOCKER_DIAGNOSTIC_MARKERS)
 
 
-def check_docker_pbt(
-    candidate_code: str,
-    property_test_code: str,
+def _pbt_execution_error(
+    kind: str,
+    message: str,
     *,
-    timeout: float = DEFAULT_PBT_TIMEOUT_SECONDS,
-    runner: SubprocessRunner | None = None,
-    image: str = SANDBOX_IMAGE,
-    harness_filename: str = PBT_HARNESS_FILENAME,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    timeout: float,
+    image: str,
+    harness_filename: str,
+    cleanup: Mapping[str, Any] | None = None,
+    counterexample: str | None = None,
+    failure_summary: str | None = None,
+) -> PbtExecutionError:
+    payload: dict[str, Any] = {
+        "kind": kind,
+        "tool": "pytest",
+        "message": message,
+        "exit_code": returncode,
+        "property_file": harness_filename,
+        "timeout_seconds": timeout,
+        "image": image,
+        "counterexample": counterexample,
+        "failure_summary": failure_summary,
+        "stdout": stdout[-4000:],
+        "stderr": stderr[-4000:],
+    }
+    if cleanup is not None:
+        payload["cleanup"] = dict(cleanup)
+    return PbtExecutionError(message, diagnostic=payload)
+
+
+def _classify_pytest_failure(
+    *,
+    returncode: int,
+    stdout: str,
+    stderr: str,
+    timeout: float,
+    image: str,
+    harness_filename: str,
+    cleanup: Mapping[str, Any],
 ) -> WitnessEvidence | None:
-    """Run the candidate + property test inside Docker; return PBT evidence if falsified.
+    """Return PBT evidence only for a genuine property counterexample.
 
-    The generated harness is only written to a temporary directory and executed via
-    ``docker run``; it is never imported or executed on the host. Raises
-    :class:`SandboxUnavailableError` or :class:`SandboxTimeoutError` with a structured
-    ``diagnostic`` dict when the sandbox cannot run.
+    Pytest exit codes 2 (interrupted/collection), 3 (internal), 4 (usage) and
+    5 (no tests) and any failure without a parsed Hypothesis counterexample are
+    routed as structured diagnostics for human review.
     """
-    if not property_test_code or not property_test_code.strip():
-        return None
-    if timeout <= 0:
-        raise ValueError("timeout must be > 0")
-
-    execute = runner or _default_subprocess_runner
-    with tempfile.TemporaryDirectory(prefix="pramana-pbt-") as tmp:
-        workdir = Path(tmp)
-        harness_path = workdir / harness_filename
-        harness_path.write_text(
-            build_pbt_harness(candidate_code, property_test_code), encoding="utf-8"
-        )
-        command = build_docker_command(workdir, image=image, harness_filename=harness_filename)
-        try:
-            result = execute(command, timeout=timeout)
-        except FileNotFoundError as exc:
-            raise SandboxUnavailableError(
-                f"Docker executable not found: {exc}",
-                diagnostic={
-                    "kind": "sandbox_unavailable",
-                    "tool": "docker",
-                    "message": f"Docker executable not found: {exc}",
-                    "image": image,
-                },
-            ) from exc
-        except PermissionError as exc:
-            raise SandboxUnavailableError(
-                f"Permission denied running Docker: {exc}",
-                diagnostic={
-                    "kind": "sandbox_unavailable",
-                    "tool": "docker",
-                    "message": f"Permission denied running Docker: {exc}",
-                    "image": image,
-                },
-            ) from exc
-        except subprocess.TimeoutExpired as exc:
-            raise SandboxTimeoutError(
-                f"Docker PBT timed out after {timeout}s",
-                diagnostic={
-                    "kind": "timeout",
-                    "tool": "docker",
-                    "message": f"Docker PBT timed out after {timeout}s",
-                    "timeout_seconds": timeout,
-                    "image": image,
-                },
-            ) from exc
-        except OSError as exc:
-            raise SandboxUnavailableError(
-                f"Unable to launch Docker: {exc}",
-                diagnostic={
-                    "kind": "sandbox_unavailable",
-                    "tool": "docker",
-                    "message": f"Unable to launch Docker: {exc}",
-                    "image": image,
-                },
-            ) from exc
-
-    returncode = int(getattr(result, "returncode", 1))
-    stdout = _output_text(getattr(result, "stdout", ""))
-    stderr = _output_text(getattr(result, "stderr", ""))
     combined = "\n".join(part for part in (stdout, stderr) if part)
-
-    if _looks_like_docker_unavailable(combined) or (
-        returncode in {125, 126, 127} and "docker" in combined.lower()
-    ):
-        raise SandboxUnavailableError(
-            "Docker sandbox is unavailable",
-            diagnostic={
-                "kind": "sandbox_unavailable",
-                "tool": "docker",
-                "message": "Docker sandbox is unavailable",
-                "image": image,
-                "exit_code": returncode,
-                "stdout": stdout[-2000:],
-                "stderr": stderr[-2000:],
-            },
-        )
-    if returncode == 0:
-        return None
-
+    lowered = combined.lower()
     counterexample = parse_hypothesis_counterexample(combined)
     failure_summary = _extract_failure_summary(combined)
+
+    # Pytest exit codes are authoritative: 2=interrupted/collection,
+    # 3=internal error, 4=usage error, 5=no tests collected, 1=test failures.
+    if returncode == 5:
+        raise _pbt_execution_error(
+            "pbt_no_tests_collected",
+            "Pytest collected no property tests",
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            timeout=timeout,
+            image=image,
+            harness_filename=harness_filename,
+            cleanup=cleanup,
+            counterexample=counterexample,
+            failure_summary=failure_summary,
+        )
+    if returncode == 4:
+        raise _pbt_execution_error(
+            "pbt_usage_error",
+            "Pytest reported a usage error",
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            timeout=timeout,
+            image=image,
+            harness_filename=harness_filename,
+            cleanup=cleanup,
+            counterexample=counterexample,
+            failure_summary=failure_summary,
+        )
+    if returncode == 3:
+        raise _pbt_execution_error(
+            "pbt_internal_error",
+            "Pytest reported an internal error",
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            timeout=timeout,
+            image=image,
+            harness_filename=harness_filename,
+            cleanup=cleanup,
+            counterexample=counterexample,
+            failure_summary=failure_summary,
+        )
+    if returncode == 2:
+        kind = (
+            "pbt_syntax_error"
+            if any(token in lowered for token in ("syntaxerror", "indentationerror", "taberror"))
+            else "pbt_collection_error"
+        )
+        raise _pbt_execution_error(
+            kind,
+            "Candidate or property test could not be parsed/collected",
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            timeout=timeout,
+            image=image,
+            harness_filename=harness_filename,
+            cleanup=cleanup,
+            counterexample=counterexample,
+            failure_summary=failure_summary,
+        )
+    if returncode != 1:
+        raise _pbt_execution_error(
+            "pbt_execution_error",
+            f"Pytest exited with unexpected status {returncode}",
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            timeout=timeout,
+            image=image,
+            harness_filename=harness_filename,
+            cleanup=cleanup,
+            counterexample=counterexample,
+            failure_summary=failure_summary,
+        )
+    if not counterexample:
+        raise _pbt_execution_error(
+            "pbt_failure_without_counterexample",
+            "Pytest failed without a parsed Hypothesis counterexample",
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            timeout=timeout,
+            image=image,
+            harness_filename=harness_filename,
+            cleanup=cleanup,
+            counterexample=counterexample,
+            failure_summary=failure_summary,
+        )
+    if not failure_summary:
+        raise _pbt_execution_error(
+            "pbt_incomplete_counterexample",
+            "Hypothesis counterexample lacks a failure summary",
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            timeout=timeout,
+            image=image,
+            harness_filename=harness_filename,
+            cleanup=cleanup,
+            counterexample=counterexample,
+            failure_summary=failure_summary,
+        )
+
     payload: dict[str, Any] = {
         "exit_code": returncode,
         "counterexample": counterexample,
@@ -840,12 +1059,189 @@ def check_docker_pbt(
         "property_file": harness_filename,
         "timeout_seconds": timeout,
         "image": image,
+        "cleanup": dict(cleanup),
     }
     return WitnessEvidence(
         witness_type="PBT_COUNTEREXAMPLE",
         deterministic_tier=1,
         payload=payload,
         repro_command=_pbt_repro_command(image=image, harness_filename=harness_filename),
+    )
+
+
+def check_docker_pbt(
+    candidate_code: str,
+    property_test_code: str,
+    *,
+    timeout: float = DEFAULT_PBT_TIMEOUT_SECONDS,
+    runner: SubprocessRunner | None = None,
+    cleanup_runner: SubprocessRunner | None = None,
+    image: str = SANDBOX_IMAGE,
+    harness_filename: str = PBT_HARNESS_FILENAME,
+) -> WitnessEvidence | None:
+    """Run the candidate + property test inside Docker; return PBT evidence if falsified.
+
+    The generated harness is only written to a temporary directory and executed via
+    ``docker run``; it is never imported or executed on the host. Raises
+    :class:`SandboxUnavailableError`, :class:`SandboxTimeoutError`, or
+    :class:`PbtExecutionError` with a structured ``diagnostic`` dict when the sandbox
+    cannot execute or pytest does not produce a genuine counterexample.
+
+    Every launched container is named and explicitly force-removed in ``finally`` so
+    timeout, exception, and normal-completion paths all clean it up.
+    """
+    if not property_test_code or not property_test_code.strip():
+        return None
+    if timeout <= 0:
+        raise ValueError("timeout must be > 0")
+
+    execute = runner or _default_subprocess_runner
+    cleanup_execute = cleanup_runner or execute
+    container_name = _new_container_name("pramana-pbt")
+    failure: CheckerDiagnosticError | None = None
+    failure_cause: BaseException | None = None
+    result: Any = None
+    cleanup_info: dict[str, Any] | None = None
+
+    with tempfile.TemporaryDirectory(prefix="pramana-pbt-") as tmp:
+        workdir = Path(tmp)
+        harness_path = workdir / harness_filename
+        harness_path.write_text(
+            build_pbt_harness(candidate_code, property_test_code), encoding="utf-8"
+        )
+        _make_workspace_readable(workdir)
+        command = build_docker_command(
+            workdir,
+            image=image,
+            harness_filename=harness_filename,
+            container_name=container_name,
+        )
+        try:
+            try:
+                result = execute(command, timeout=timeout)
+            except FileNotFoundError as exc:
+                failure = SandboxUnavailableError(
+                    f"Docker executable not found: {exc}",
+                    diagnostic={
+                        "kind": "sandbox_unavailable",
+                        "tool": "docker",
+                        "message": f"Docker executable not found: {exc}",
+                        "image": image,
+                        "container_name": container_name,
+                    },
+                )
+                failure_cause = exc
+            except PermissionError as exc:
+                failure = SandboxUnavailableError(
+                    f"Permission denied running Docker: {exc}",
+                    diagnostic={
+                        "kind": "sandbox_unavailable",
+                        "tool": "docker",
+                        "message": f"Permission denied running Docker: {exc}",
+                        "image": image,
+                        "container_name": container_name,
+                    },
+                )
+                failure_cause = exc
+            except subprocess.TimeoutExpired as exc:
+                failure = SandboxTimeoutError(
+                    f"Docker PBT timed out after {timeout}s",
+                    diagnostic={
+                        "kind": "timeout",
+                        "tool": "docker",
+                        "message": f"Docker PBT timed out after {timeout}s",
+                        "timeout_seconds": timeout,
+                        "image": image,
+                        "container_name": container_name,
+                    },
+                )
+                failure_cause = exc
+            except OSError as exc:
+                failure = SandboxUnavailableError(
+                    f"Unable to launch Docker: {exc}",
+                    diagnostic={
+                        "kind": "sandbox_unavailable",
+                        "tool": "docker",
+                        "message": f"Unable to launch Docker: {exc}",
+                        "image": image,
+                        "container_name": container_name,
+                    },
+                )
+                failure_cause = exc
+        finally:
+            cleanup_info = _cleanup_docker_container(cleanup_execute, container_name)
+
+    if failure is not None:
+        failure.diagnostic["cleanup"] = cleanup_info
+        raise failure from failure_cause
+
+    returncode = int(getattr(result, "returncode", 1))
+    stdout = _output_text(getattr(result, "stdout", ""))
+    stderr = _output_text(getattr(result, "stderr", ""))
+    combined = "\n".join(part for part in (stdout, stderr) if part)
+    cleanup_record = cleanup_info or {
+        "container_name": container_name,
+        "removed": False,
+        "error": "cleanup was not executed",
+    }
+
+    if _looks_like_docker_unavailable(stderr) or (
+        returncode in {125, 126, 127} and "docker" in stderr.lower()
+    ):
+        raise SandboxUnavailableError(
+            "Docker sandbox is unavailable",
+            diagnostic={
+                "kind": "sandbox_unavailable",
+                "tool": "docker",
+                "message": "Docker sandbox is unavailable",
+                "image": image,
+                "container_name": container_name,
+                "exit_code": returncode,
+                "stdout": stdout[-2000:],
+                "stderr": stderr[-2000:],
+                "combined": combined[-2000:] if not stderr else "",
+                "cleanup": cleanup_record,
+            },
+        )
+    if returncode == 0:
+        if not cleanup_record.get("removed"):
+            raise SandboxUnavailableError(
+                "Docker sandbox cleanup failed",
+                diagnostic={
+                    "kind": "sandbox_cleanup_failed",
+                    "tool": "docker",
+                    "message": "Docker sandbox container could not be removed",
+                    "image": image,
+                    "container_name": container_name,
+                    "exit_code": returncode,
+                    "cleanup": cleanup_record,
+                },
+            )
+        return None
+    if not cleanup_record.get("removed"):
+        raise SandboxUnavailableError(
+            "Docker sandbox cleanup failed",
+            diagnostic={
+                "kind": "sandbox_cleanup_failed",
+                "tool": "docker",
+                "message": "Docker sandbox container could not be removed",
+                "image": image,
+                "container_name": container_name,
+                "exit_code": returncode,
+                "stdout": stdout[-2000:],
+                "stderr": stderr[-2000:],
+                "cleanup": cleanup_record,
+            },
+        )
+
+    return _classify_pytest_failure(
+        returncode=returncode,
+        stdout=stdout,
+        stderr=stderr,
+        timeout=timeout,
+        image=image,
+        harness_filename=harness_filename,
+        cleanup=cleanup_record,
     )
 
 
@@ -919,6 +1315,7 @@ CODEQL_REPRO_COMMAND = (
     "codeql/<language>-queries:codeql-suites/<language>-security-extended.qls "
     "--format=sarif-latest --output=results.sarif"
 )
+CODEQL_SANDBOX_IMAGE = "pramana-codeql-sandbox:latest"
 
 
 def _rule_metadata_map(run: Mapping[str, Any]) -> dict[str, Mapping[str, Any]]:
@@ -1155,75 +1552,132 @@ def _infer_codeql_language(filename: str, language: str | None = None) -> str:
     return "python"
 
 
-def _run_codeql_step(
-    runner: SubprocessRunner, args: Sequence[str], *, timeout: float
-) -> subprocess.CompletedProcess[str]:
-    try:
-        result = runner(args, timeout=timeout)
-    except FileNotFoundError as exc:
-        raise CodeQLUnavailableError(
-            f"CodeQL CLI not found: {exc}",
-            diagnostic={
-                "kind": "codeql_unavailable",
-                "tool": "codeql",
-                "message": f"CodeQL CLI not found: {exc}",
-                "command": list(args),
-            },
-        ) from exc
-    except subprocess.TimeoutExpired as exc:
-        raise CodeQLExecutionError(
-            f"CodeQL timed out after {timeout}s",
-            diagnostic={
-                "kind": "codeql_timeout",
-                "tool": "codeql",
-                "message": f"CodeQL timed out after {timeout}s",
-                "timeout_seconds": timeout,
-                "command": list(args),
-            },
-        ) from exc
-    except OSError as exc:
-        raise CodeQLUnavailableError(
-            f"Unable to launch CodeQL: {exc}",
-            diagnostic={
-                "kind": "codeql_unavailable",
-                "tool": "codeql",
-                "message": f"Unable to launch CodeQL: {exc}",
-                "command": list(args),
-            },
-        ) from exc
-    returncode = int(getattr(result, "returncode", 1))
-    if returncode != 0:
-        stdout = _output_text(getattr(result, "stdout", ""))
-        stderr = _output_text(getattr(result, "stderr", ""))
-        raise CodeQLExecutionError(
-            f"CodeQL command failed with exit code {returncode}",
-            diagnostic={
-                "kind": "codeql_failed",
-                "tool": "codeql",
-                "message": f"CodeQL command failed with exit code {returncode}",
-                "exit_code": returncode,
-                "command": list(args),
-                "stdout": stdout[-2000:],
-                "stderr": stderr[-2000:],
-            },
+def _default_codeql_query_suite(language: str) -> str:
+    return (
+        f"codeql/{language}-queries:codeql-suites/"
+        f"{language}-security-extended.qls"
+    )
+
+
+def build_codeql_docker_command(
+    workdir: str | Path,
+    *,
+    language: str = "python",
+    query_suite: str | None = None,
+    image: str = CODEQL_SANDBOX_IMAGE,
+    container_name: str | None = None,
+) -> list[str]:
+    """Build a hardened Docker command that runs CodeQL inside the sandbox image.
+
+    Candidate source is mounted read-only at ``/work``. The CodeQL database and SARIF
+    are written only to a size-limited noexec tmpfs inside the container; SARIF is
+    emitted on stdout after CodeQL logs are redirected to stderr.
+    """
+    ql_lang = _codeql_language(language)
+    suite = query_suite or _default_codeql_query_suite(ql_lang)
+    script = (
+        "codeql database create /tmp/codeql-db "
+        f"--language={ql_lang} --source-root=/work >&2 && "
+        f"codeql database analyze /tmp/codeql-db {shlex.quote(suite)} "
+        "--format=sarif-latest --output=/tmp/results.sarif >&2 && "
+        "cat /tmp/results.sarif"
+    )
+    command = [
+        "docker",
+        "run",
+        "--rm",
+        "--pull=never",
+    ]
+    if container_name:
+        command.extend(
+            [
+                "--name",
+                container_name,
+                "--label",
+                "pramana.sandbox=codeql",
+            ]
         )
-    return result
+    command.extend(
+        [
+            "--network",
+            "none",
+            "--read-only",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--pids-limit",
+            "128",
+            "--memory",
+            "2g",
+            "--cpus",
+            "1",
+            "--tmpfs",
+            "/tmp:rw,noexec,nosuid,size=512m",
+            "--env",
+            "HOME=/tmp",
+            "-v",
+            f"{Path(workdir)}:/work:ro",
+            image,
+            "sh",
+            "-c",
+            script,
+        ]
+    )
+    return command
+
+
+def _codeql_execution_error(
+    kind: str,
+    message: str,
+    *,
+    timeout: float,
+    image: str,
+    container_name: str,
+    cleanup: Mapping[str, Any],
+    returncode: int | None = None,
+    stdout: str = "",
+    stderr: str = "",
+    command: Sequence[str] | None = None,
+) -> CodeQLExecutionError:
+    payload: dict[str, Any] = {
+        "kind": kind,
+        "tool": "codeql",
+        "message": message,
+        "image": image,
+        "container_name": container_name,
+        "timeout_seconds": timeout,
+        "cleanup": dict(cleanup),
+    }
+    if returncode is not None:
+        payload["exit_code"] = returncode
+    if stdout:
+        payload["stdout"] = stdout[-4000:]
+    if stderr:
+        payload["stderr"] = stderr[-4000:]
+    if command is not None:
+        payload["command"] = list(command)
+    return CodeQLExecutionError(message, diagnostic=payload)
 
 
 def run_codeql_batch(
     files: Mapping[str, str],
     *,
     language: str = "python",
-    timeout: float = 300.0,
+    timeout: float = 600.0,
     runner: SubprocessRunner | None = None,
+    cleanup_runner: SubprocessRunner | None = None,
     query_suite: str | None = None,
+    image: str = CODEQL_SANDBOX_IMAGE,
 ) -> dict[str, list[WitnessEvidence]]:
-    """Create one CodeQL database for ``files``, analyze it, and map SARIF per file.
+    """Create and analyze a CodeQL database inside the hardened Docker sandbox.
 
-    Writes candidate files into a temporary workspace, runs ``codeql database create``
-    then ``codeql database analyze --format=sarif-latest``, and returns findings keyed
-    by the input filename. When CodeQL is not on PATH (and no runner is injected),
-    returns an empty finding list for every file without touching the host further.
+    Candidate files are written to a temporary workspace and bind-mounted read-only
+    at ``/work`` inside a network-disabled, read-only-rootfs container. The container
+    runs ``codeql database create`` then ``codeql database analyze --format=sarif-latest``
+    and emits SARIF on stdout for parsing. Missing Docker/CodeQL tooling raises
+    :class:`CodeQLUnavailableError`; failed analysis or invalid SARIF raises
+    :class:`CodeQLExecutionError`; neither is treated as a clean result.
     """
     if not files:
         return {}
@@ -1231,72 +1685,187 @@ def run_codeql_batch(
         raise ValueError("timeout must be > 0")
     safe_files = {_validate_relative_filename(name): code for name, code in files.items()}
     ql_lang = _codeql_language(language)
-    suite = query_suite or (
-        f"codeql/{ql_lang}-queries:codeql-suites/{ql_lang}-security-extended.qls"
-    )
-    execute = runner
-    if execute is None:
-        if shutil.which("codeql") is None:
-            return {name: [] for name in safe_files}
-        execute = _default_subprocess_runner
+    execute = runner or _default_subprocess_runner
+    cleanup_execute = cleanup_runner or execute
+    container_name = _new_container_name("pramana-codeql")
+    failure: CheckerDiagnosticError | None = None
+    failure_cause: BaseException | None = None
+    result: Any = None
+    cleanup_info: dict[str, Any] | None = None
+    command: list[str] = []
 
     with tempfile.TemporaryDirectory(prefix="pramana-codeql-") as tmp:
-        root = Path(tmp)
-        workspace = root / "workspace"
+        workspace = Path(tmp) / "workspace"
         workspace.mkdir(parents=True, exist_ok=True)
         for relative_name, content in safe_files.items():
             destination = workspace / relative_name
             destination.parent.mkdir(parents=True, exist_ok=True)
             destination.write_text(content, encoding="utf-8")
+        _make_workspace_readable(workspace.parent)
 
-        db_path = root / "codeql-db"
-        sarif_path = root / "results.sarif"
-        create_args = [
-            "codeql",
-            "database",
-            "create",
-            str(db_path),
-            f"--language={ql_lang}",
-            f"--source-root={workspace}",
-        ]
-        analyze_args = [
-            "codeql",
-            "database",
-            "analyze",
-            str(db_path),
-            suite,
-            "--format=sarif-latest",
-            f"--output={sarif_path}",
-        ]
-        _run_codeql_step(execute, create_args, timeout=timeout)
-        _run_codeql_step(execute, analyze_args, timeout=timeout)
-
-        if not sarif_path.is_file():
-            return {name: [] for name in safe_files}
+        command = build_codeql_docker_command(
+            workspace,
+            language=ql_lang,
+            query_suite=query_suite,
+            image=image,
+            container_name=container_name,
+        )
         try:
-            sarif_data = json.loads(sarif_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise CodeQLExecutionError(
-                f"CodeQL produced unreadable SARIF: {exc}",
-                diagnostic={
-                    "kind": "codeql_invalid_sarif",
-                    "tool": "codeql",
-                    "message": f"CodeQL produced unreadable SARIF: {exc}",
-                    "sarif_path": str(sarif_path),
-                },
-            ) from exc
-        if not isinstance(sarif_data, dict):
-            raise CodeQLExecutionError(
-                "CodeQL SARIF root is not a JSON object",
-                diagnostic={
-                    "kind": "codeql_invalid_sarif",
-                    "tool": "codeql",
-                    "message": "CodeQL SARIF root is not a JSON object",
-                },
-            )
-        return {
-            name: parse_sarif_findings(sarif_data, name) for name in safe_files
-        }
+            try:
+                result = execute(command, timeout=timeout)
+            except FileNotFoundError as exc:
+                failure = CodeQLUnavailableError(
+                    f"Docker executable not found for CodeQL sandbox: {exc}",
+                    diagnostic={
+                        "kind": "codeql_unavailable",
+                        "tool": "docker",
+                        "message": f"Docker executable not found: {exc}",
+                        "image": image,
+                        "container_name": container_name,
+                    },
+                )
+                failure_cause = exc
+            except PermissionError as exc:
+                failure = CodeQLUnavailableError(
+                    f"Permission denied launching CodeQL sandbox: {exc}",
+                    diagnostic={
+                        "kind": "codeql_unavailable",
+                        "tool": "docker",
+                        "message": f"Permission denied running Docker: {exc}",
+                        "image": image,
+                        "container_name": container_name,
+                    },
+                )
+                failure_cause = exc
+            except subprocess.TimeoutExpired as exc:
+                failure = CodeQLExecutionError(
+                    f"CodeQL sandbox timed out after {timeout}s",
+                    diagnostic={
+                        "kind": "codeql_timeout",
+                        "tool": "codeql",
+                        "message": f"CodeQL timed out after {timeout}s",
+                        "timeout_seconds": timeout,
+                        "image": image,
+                        "container_name": container_name,
+                    },
+                )
+                failure_cause = exc
+            except OSError as exc:
+                failure = CodeQLUnavailableError(
+                    f"Unable to launch CodeQL sandbox: {exc}",
+                    diagnostic={
+                        "kind": "codeql_unavailable",
+                        "tool": "docker",
+                        "message": f"Unable to launch Docker: {exc}",
+                        "image": image,
+                        "container_name": container_name,
+                    },
+                )
+                failure_cause = exc
+        finally:
+            cleanup_info = _cleanup_docker_container(cleanup_execute, container_name)
+
+    if failure is not None:
+        failure.diagnostic["cleanup"] = cleanup_info
+        raise failure from failure_cause
+
+    returncode = int(getattr(result, "returncode", 1))
+    stdout = _output_text(getattr(result, "stdout", ""))
+    stderr = _output_text(getattr(result, "stderr", ""))
+    cleanup_record = cleanup_info or {
+        "container_name": container_name,
+        "removed": False,
+        "error": "cleanup was not executed",
+    }
+
+    if _looks_like_docker_unavailable(stderr) or (
+        returncode in {125, 126, 127} and "docker" in stderr.lower()
+    ):
+        raise CodeQLUnavailableError(
+            "CodeQL sandbox is unavailable",
+            diagnostic={
+                "kind": "codeql_unavailable",
+                "tool": "docker",
+                "message": "CodeQL sandbox image or Docker daemon is unavailable",
+                "image": image,
+                "container_name": container_name,
+                "exit_code": returncode,
+                "stdout": stdout[-2000:],
+                "stderr": stderr[-2000:],
+                "cleanup": cleanup_record,
+            },
+        )
+    if not cleanup_record.get("removed"):
+        raise _codeql_execution_error(
+            "codeql_cleanup_failed",
+            "CodeQL sandbox container could not be removed",
+            timeout=timeout,
+            image=image,
+            container_name=container_name,
+            cleanup=cleanup_record,
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            command=command,
+        )
+    if returncode != 0:
+        raise _codeql_execution_error(
+            "codeql_failed",
+            f"CodeQL sandbox command failed with exit code {returncode}",
+            timeout=timeout,
+            image=image,
+            container_name=container_name,
+            cleanup=cleanup_record,
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            command=command,
+        )
+
+    try:
+        sarif_data = json.loads(stdout)
+    except json.JSONDecodeError as exc:
+        raise _codeql_execution_error(
+            "codeql_invalid_sarif",
+            f"CodeQL produced unreadable SARIF: {exc}",
+            timeout=timeout,
+            image=image,
+            container_name=container_name,
+            cleanup=cleanup_record,
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            command=command,
+        ) from exc
+    if not isinstance(sarif_data, dict):
+        raise _codeql_execution_error(
+            "codeql_invalid_sarif",
+            "CodeQL SARIF root is not a JSON object",
+            timeout=timeout,
+            image=image,
+            container_name=container_name,
+            cleanup=cleanup_record,
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            command=command,
+        )
+    if not isinstance(sarif_data.get("runs"), list):
+        raise _codeql_execution_error(
+            "codeql_invalid_sarif",
+            "CodeQL SARIF object has no runs list",
+            timeout=timeout,
+            image=image,
+            container_name=container_name,
+            cleanup=cleanup_record,
+            returncode=returncode,
+            stdout=stdout,
+            stderr=stderr,
+            command=command,
+        )
+    return {
+        name: parse_sarif_findings(sarif_data, name) for name in safe_files
+    }
 
 
 def check_codeql(
@@ -1304,10 +1873,10 @@ def check_codeql(
     *,
     filename: str = "target.py",
     language: str | None = None,
-    timeout: float = 300.0,
+    timeout: float = 600.0,
     runner: SubprocessRunner | None = None,
 ) -> WitnessEvidence | None:
-    """Run the Tier-2 CodeQL check for one candidate file; return first finding."""
+    """Run the Tier-2 CodeQL check for one candidate file in the Docker sandbox."""
     if not candidate_code or not candidate_code.strip():
         return None
     ql_lang = _infer_codeql_language(filename, language)
@@ -1341,17 +1910,28 @@ def _diagnostic_outcome(
     *,
     trial_index: int,
     seed: int,
-    witness_type: str,
-    diagnostic: Mapping[str, Any],
+    diagnostics: Sequence[tuple[str, int, Mapping[str, Any]]],
 ) -> TrialOutcome:
+    witness_type, deterministic_tier, diagnostic = diagnostics[0]
+    payload = dict(diagnostic)
+    related = [
+        {
+            "witness_type": related_type,
+            "deterministic_tier": related_tier,
+            "diagnostic": dict(related_diagnostic),
+        }
+        for related_type, related_tier, related_diagnostic in diagnostics[1:]
+    ]
+    if related:
+        payload["related_diagnostics"] = related
     return TrialOutcome(
         trial_index=trial_index,
         seed=seed,
         verdict=Verdict.HUMAN_REVIEW_REQUIRED,
         witness=WitnessEvidence(
             witness_type=witness_type,
-            deterministic_tier=0,
-            payload=dict(diagnostic),
+            deterministic_tier=deterministic_tier,
+            payload=payload,
         ),
     )
 
@@ -1375,7 +1955,13 @@ def run_trial(
     pbt_timeout: float = DEFAULT_PBT_TIMEOUT_SECONDS,
     now: datetime | None = None,
 ) -> TrialOutcome:
-    """Run Tier 0 -> Tier 1 -> Tier 2 and return the first proven witness outcome."""
+    """Run Tier 0 -> Tier 1 -> Tier 2 in priority order.
+
+    A proven witness from any tier yields ``FALSIFIED``. If no witness is proven and
+    any applicable checker was unavailable or inconclusive, the trial abstains as
+    ``HUMAN_REVIEW_REQUIRED`` with structured diagnostics; ``VERIFIED`` is returned
+    only when every applicable checker actually completed cleanly.
+    """
     del client  # reserved for generation flows; deterministic checkers do not call LLMs
     language = str(task.get("language", "python"))
     explicit_code = _explicit_candidate_code(task)
@@ -1396,17 +1982,27 @@ def run_trial(
         if isinstance(task_now, datetime):
             resolved_now = task_now
 
+    diagnostics: list[tuple[str, int, Mapping[str, Any]]] = []
+
     # Tier 0: slopsquatting (PyPI / npm).
     try:
-        evidence = check_slopsquatting(
+        evidence, registry_diagnostics = _check_slopsquatting(
             slop_source,
             language=language,
             client=resolved_registry_client,
             cache_path=resolved_cache_path,
             now=resolved_now,
         )
-    except Exception:  # registry problems are never falsifications
+    except Exception as exc:  # never a falsification; surface for human review
         evidence = None
+        registry_diagnostics = [
+            {
+                "kind": "registry_check_error",
+                "tool": "registry",
+                "message": f"Tier-0 registry check failed: {type(exc).__name__}: {exc}",
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        ]
     if evidence is not None:
         return TrialOutcome(
             trial_index=trial_index,
@@ -1414,6 +2010,8 @@ def run_trial(
             verdict=Verdict.FALSIFIED,
             witness=evidence,
         )
+    for diagnostic in registry_diagnostics:
+        diagnostics.append(("SLOPSQUATTING_DIAGNOSTIC", 0, diagnostic))
 
     # Tier 1: hardened Docker Hypothesis PBT.
     property_test_code = task.get("property_test_code")
@@ -1426,12 +2024,13 @@ def run_trial(
                 runner=resolved_pbt_runner,
             )
         except CheckerDiagnosticError as exc:
-            return _diagnostic_outcome(
-                trial_index=trial_index,
-                seed=seed,
-                witness_type="SANDBOX_DIAGNOSTIC",
-                diagnostic=exc.diagnostic,
+            witness_type = (
+                "SANDBOX_DIAGNOSTIC"
+                if isinstance(exc, (SandboxUnavailableError, SandboxTimeoutError))
+                else "PBT_DIAGNOSTIC"
             )
+            diagnostics.append((witness_type, 1, exc.diagnostic))
+            evidence = None
         if evidence is not None:
             return TrialOutcome(
                 trial_index=trial_index,
@@ -1440,7 +2039,7 @@ def run_trial(
                 witness=evidence,
             )
 
-    # Tier 2: CodeQL SARIF analysis.
+    # Tier 2: CodeQL SARIF analysis inside the hardened sandbox.
     if explicit_code.strip():
         entry_point = task.get("entry_point")
         default_name = "target.py" if language.lower() in {"python", "py"} else "target.js"
@@ -1459,12 +2058,8 @@ def run_trial(
                 runner=resolved_codeql_runner,
             )
         except CheckerDiagnosticError as exc:
-            return _diagnostic_outcome(
-                trial_index=trial_index,
-                seed=seed,
-                witness_type="CODEQL_DIAGNOSTIC",
-                diagnostic=exc.diagnostic,
-            )
+            diagnostics.append(("CODEQL_DIAGNOSTIC", 2, exc.diagnostic))
+            evidence = None
         if evidence is not None:
             return TrialOutcome(
                 trial_index=trial_index,
@@ -1472,6 +2067,13 @@ def run_trial(
                 verdict=Verdict.FALSIFIED,
                 witness=evidence,
             )
+
+    if diagnostics:
+        return _diagnostic_outcome(
+            trial_index=trial_index,
+            seed=seed,
+            diagnostics=diagnostics,
+        )
 
     return TrialOutcome(
         trial_index=trial_index,
