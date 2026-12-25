@@ -746,20 +746,6 @@ def test_save_bundle_with_mask_clears_signature(tmp_path: Path) -> None:
     assert not verify_bundle(loaded, private_key.public_key())
 
 
-@pytest.mark.parametrize(
-    ("module_func", "message"),
-    [
-        ("modules.claim_witness", "part2-claims-indic"),
-    ],
-)
-def test_module_stubs_are_typed_stubs(module_func: str, message: str) -> None:
-    import importlib
-
-    module = importlib.import_module(module_func)
-    with pytest.raises(NotImplementedError, match=message):
-        module.run_trial({"id": "t"}, trial_index=0, seed=0)
-
-
 def test_stats_engine_is_implemented_for_part3() -> None:
     from validation import stats_engine
 
