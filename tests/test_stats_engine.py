@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import sys
@@ -12,7 +13,6 @@ from typing import Any
 
 import pytest
 
-from demo import app as demo_app
 from kernel import runner
 from kernel.schema import (
     ReproducibilityBundle,
@@ -22,6 +22,14 @@ from kernel.schema import (
 )
 from kernel.signer import generate_keypair
 from validation import stats_engine
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_DEMO_SPEC = importlib.util.spec_from_file_location(
+    "pramana_demo_app", REPO_ROOT / "demo" / "app.py"
+)
+assert _DEMO_SPEC is not None and _DEMO_SPEC.loader is not None
+demo_app = importlib.util.module_from_spec(_DEMO_SPEC)
+_DEMO_SPEC.loader.exec_module(demo_app)
 
 TIMESTAMP = datetime(2026, 7, 1, 9, 30, tzinfo=UTC)
 SHA256_ZERO = "0" * 64
