@@ -273,9 +273,12 @@ def _dry_run_subprocess_runner(task: Mapping[str, Any]) -> Any:
     def fake_runner(
         args: Sequence[str], *, timeout: float = 0.0
     ) -> subprocess.CompletedProcess[str]:
-        del args, timeout
+        del timeout
+        argv = list(args)
+        if len(argv) >= 2 and argv[0] == "docker" and argv[1] == "rm":
+            return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
         return subprocess.CompletedProcess(
-            args=["docker"],
+            args=argv,
             returncode=1 if failure else 0,
             stdout=stdout,
             stderr="",
@@ -341,27 +344,25 @@ def _dry_run_sarif(task: Mapping[str, Any], filename: str) -> dict[str, Any]:
 
 def _dry_run_codeql_runner(task: Mapping[str, Any], filename: str) -> Any:
     is_taint = str(task.get("category", "")) == "taint_security"
-    sarif = (
-        _dry_run_sarif(task, filename)
-        if is_taint
-        else {"version": "2.1.0", "runs": []}
-    )
+    empty_sarif = {"version": "2.1.0", "runs": []}
 
     def fake_runner(
         args: Sequence[str], *, timeout: float = 0.0
     ) -> subprocess.CompletedProcess[str]:
         del timeout
-        if "analyze" in args:
-            output = next(
-                (arg.split("=", 1)[1] for arg in args if arg.startswith("--output=")),
-                None,
-            )
-            if output:
-                output_path = Path(output)
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-                output_path.write_text(json.dumps(sarif), encoding="utf-8")
+        argv = list(args)
+        if len(argv) >= 2 and argv[0] == "docker" and argv[1] == "rm":
+            return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+        sarif = (
+            _dry_run_sarif(task, filename)
+            if is_taint
+            else empty_sarif
+        )
         return subprocess.CompletedProcess(
-            args=list(args), returncode=0, stdout="", stderr=""
+            args=argv,
+            returncode=0,
+            stdout=json.dumps(sarif),
+            stderr="",
         )
 
     return fake_runner
