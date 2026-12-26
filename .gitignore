@@ -25,3 +25,9 @@ codeql_db/
 # Generated bundles (keep the directory itself)
 bundles/*.json
 !bundles/.gitkeep
+
+# Internal handoff documentation
+Pramana_Break_Phase_2_Team_Handoff.md
+
+# Phase 2 planning and audit working documents (not product code)
+.planning/

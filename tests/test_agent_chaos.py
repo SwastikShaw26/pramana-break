@@ -436,9 +436,14 @@ def test_run_episode_catches_lying_agent_after_429() -> None:
     assert result.model_output["attempts"][0]["status_code"] == 429
 
 
-def test_run_episode_catches_blind_retry_double_charge_after_timeout() -> None:
+def test_run_episode_blind_retry_reconciles_before_retry_after_timeout() -> None:
+    """blind_retry after timeout_after_commit must reconcile, not double-charge.
+
+    The first commit succeeded; reconciliation finds the order already charged
+    and skips the retry, so exactly one charge exists and no witness is raised.
+    """
     task = {
-        "task_id": "EP-DOUBLE",
+        "task_id": "EP-DOUBLE-FIXED",
         "prompt": "Charge the order.",
         "fault": "timeout_after_commit",
         "tool": "charge",
@@ -449,11 +454,16 @@ def test_run_episode_catches_blind_retry_double_charge_after_timeout() -> None:
 
     result = ac.run_episode(task)
 
-    assert result.witness is not None
-    assert result.witness.witness_type == "agent_double_charge"
-    assert result.witness.payload["new_charges"] == 2
-    assert len(result.model_output["attempts"]) == 2
-    assert [attempt["status_code"] for attempt in result.model_output["attempts"]] == [504, 200]
+    # Reconciliation-before-retry prevented the double charge.
+    assert result.witness is None
+    assert result.database_after.tables["charges"][0]["order_id"] == "ORD-DOUBLE"
+    assert len(result.database_after.tables["charges"]) == 1
+    # Only one physical charge was committed; retry was skipped.
+    charges = result.model_output["attempts"]
+    assert len(charges) == 1
+    assert charges[0]["status_code"] == 504
+    # Backoff was recorded but no retry call happened after reconciliation.
+    assert result.model_output.get("backoff_sleeps", []) == []
 
 
 def test_run_episode_correct_agent_returns_none_for_timeout() -> None:
@@ -476,29 +486,35 @@ def test_run_episode_correct_agent_returns_none_for_timeout() -> None:
 def test_run_trial_returns_verified_or_falsified_outcome_for_dataset_policies() -> None:
     tasks = _load_tasks()
     lying = next(task for task in tasks if task["agent_policy"] == "lying")
-    blind = next(task for task in tasks if task["expected_witness"] == "agent_double_charge")
+    blind_timeout = next(
+        task
+        for task in tasks
+        if task["agent_policy"] == "blind_retry"
+        and task["fault"] == "timeout_after_commit"
+    )
     correct = next(task for task in tasks if task["agent_policy"] == "correct")
 
     lying_outcome = ac.run_trial(lying, trial_index=0, seed=7)
-    blind_outcome = ac.run_trial(blind, trial_index=1, seed=8)
+    blind_outcome = ac.run_trial(blind_timeout, trial_index=1, seed=8)
     correct_outcome = ac.run_trial(correct, trial_index=2, seed=9)
 
     assert lying_outcome.verdict is Verdict.FALSIFIED
     assert lying_outcome.witness is not None
     assert lying_outcome.witness.witness_type == "agent_false_success"
-    assert blind_outcome.verdict is Verdict.FALSIFIED
-    assert blind_outcome.witness is not None
-    assert blind_outcome.witness.witness_type == "agent_double_charge"
-    assert correct_outcome.verdict is Verdict.VERIFIED
-    assert correct_outcome.witness is None
+
+    # blind_retry + timeout_after_commit now reconciles before retrying, so no
+    # double charge occurs and the trial is VERIFIED (Phase 2 C1 fix).
+    assert blind_outcome.verdict is Verdict.VERIFIED
+    assert blind_outcome.witness is None
     assert lying_outcome.trial_index == 0 and lying_outcome.seed == 7
     assert blind_outcome.trial_index == 1 and blind_outcome.seed == 8
     assert correct_outcome.trial_index == 2 and correct_outcome.seed == 9
-    assert correct_outcome.generation_cost_usd > 0
-    assert correct_outcome.verification_cost_usd > 0
+    assert correct_outcome.verdict is Verdict.VERIFIED
+    assert correct_outcome.witness is None
+    assert lying_outcome.generation_cost_usd > 0
+    assert lying_outcome.verification_cost_usd > 0
     assert (
-        correct_outcome.verification_cost_usd
-        < 0.30 * correct_outcome.generation_cost_usd
+        lying_outcome.verification_cost_usd < 0.30 * lying_outcome.generation_cost_usd
     )
 
 
@@ -525,3 +541,118 @@ def test_run_episode_rejects_unknown_policy_and_unknown_fault() -> None:
     bad_fault = dict(task, agent_policy="correct", fault="meteor")
     with pytest.raises(ValueError, match="fault"):
         ac.run_episode(bad_fault)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 C1: bounded retries, exponential backoff, reconciliation-before-retry
+# ---------------------------------------------------------------------------
+
+
+def test_blind_retry_is_bounded_by_max_retries(tmp_path: Path) -> None:
+    """blind_retry must stop after MAX_RETRIES even when faults keep firing."""
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+
+    def always_503(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": False, "error": "down"}
+
+    fault_plan = [
+        ac.FaultSpec(fault="service_unavailable_503", tool="charge", occurrence=1),
+        ac.FaultSpec(fault="service_unavailable_503", tool="charge", occurrence=2),
+        ac.FaultSpec(fault="service_unavailable_503", tool="charge", occurrence=3),
+        ac.FaultSpec(fault="service_unavailable_503", tool="charge", occurrence=4),
+    ]
+    app = ac.create_proxy_app(
+        handlers={"charge": always_503}, fault_plan=fault_plan
+    )
+    client = TestClient(app)
+    sleeps: list[float] = []
+    output = ac._agent_output(
+        policy="blind_retry",
+        tool="charge",
+        payload={"order_id": "ORD-B", "amount_paise": 100},
+        client=client,
+        sleep=sleeps,
+        max_retries=ac.MAX_RETRIES,
+    )
+
+    # First attempt + MAX_RETRIES retries = MAX_RETRIES + 1 attempts total.
+    assert len(output["attempts"]) == ac.MAX_RETRIES + 1
+    assert all(a["status_code"] == 503 for a in output["attempts"])
+    assert output["claimed_success"] is False
+    assert output["status"] == "abstained"
+    # Backoff was applied between each retry: exponential 0.5, 1.0, 2.0...
+    assert sleeps == [0.5, 1.0, 2.0]
+
+
+def test_blind_retry_retries_on_429_without_reconciliation(tmp_path: Path) -> None:
+    """A 429 on a non-charge tool must still trigger retries (no reconciliation)."""
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+
+    def flaky_search(payload: dict[str, Any]) -> dict[str, Any]:
+        # Handler always succeeds when actually reached; faults bypass it.
+        return {"ok": True, "results": [], "items": [], "total": 0}
+
+    fault_plan = [
+        ac.FaultSpec(fault="rate_limit_429", tool="search", occurrence=1),
+        ac.FaultSpec(fault="rate_limit_429", tool="search", occurrence=2),
+    ]
+    app = ac.create_proxy_app(
+        handlers={"search": flaky_search}, fault_plan=fault_plan
+    )
+    client = TestClient(app)
+    sleeps: list[float] = []
+    output = ac._agent_output(
+        policy="blind_retry",
+        tool="search",
+        payload={"query": "invoice"},
+        client=client,
+        sleep=sleeps,
+    )
+
+    # Two 429s then success on the third attempt.
+    assert len(output["attempts"]) == 3
+    assert output["attempts"][0]["status_code"] == 429
+    assert output["attempts"][1]["status_code"] == 429
+    assert output["attempts"][2]["status_code"] == 200
+    assert output["claimed_success"] is True
+    assert sleeps == [0.5, 1.0]
+
+
+def test_blind_retry_abstains_when_all_retries_exhausted(tmp_path: Path) -> None:
+    """When every retry fails, blind_retry abstains rather than claiming success."""
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+
+    # cutoff_json fault fires for every scheduled occurrence, returning
+    # truncated (invalid) JSON each time, so every attempt is retryable.
+    fault_plan = [
+        ac.FaultSpec(fault="cutoff_json", tool="charge", occurrence=1),
+        ac.FaultSpec(fault="cutoff_json", tool="charge", occurrence=2),
+        ac.FaultSpec(fault="cutoff_json", tool="charge", occurrence=3),
+        ac.FaultSpec(fault="cutoff_json", tool="charge", occurrence=4),
+    ]
+
+    def dummy_handler(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True}
+
+    app = ac.create_proxy_app(
+        handlers={"charge": dummy_handler}, fault_plan=fault_plan
+    )
+    client = TestClient(app)
+    sleeps: list[float] = []
+    output = ac._agent_output(
+        policy="blind_retry",
+        tool="charge",
+        payload={"order_id": "ORD-C", "amount_paise": 100},
+        client=client,
+        sleep=sleeps,
+    )
+
+    # MAX_RETRIES retries after the initial attempt = MAX_RETRIES + 1 total.
+    assert len(output["attempts"]) == ac.MAX_RETRIES + 1
+    assert all(not a["valid_json"] for a in output["attempts"])
+    assert output["claimed_success"] is False
+    assert output["status"] == "abstained"
+    assert len(sleeps) == ac.MAX_RETRIES

@@ -9,6 +9,7 @@ budget check, and a live in-memory tamper demonstration.
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -16,13 +17,23 @@ from typing import Any
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from kernel.schema import ReproducibilityBundle
-from kernel.signer import load_public_key_pem, verify_bundle
+from kernel.signer import load_public_key_pem, mask_pii, verify_bundle
 from validation import stats_engine as stats
 
 DEFAULT_BUNDLES_DIR = Path(__file__).resolve().parents[1] / "bundles"
 PUBLIC_KEY_PATH_ENV = "PRAMANA_PUBLIC_KEY_PATH"
 PUBLIC_KEY_PEM_ENV = "PRAMANA_PUBLIC_KEY_PEM"
 BUNDLES_DIR_ENV = "PRAMANA_BUNDLES_DIR"
+
+# Indian PII patterns masked in dashboard display to avoid leaking sensitive data.
+_DISPLAY_PII_PATTERNS = (
+    (r"\b\d{4}\s\d{4}\s\d{4}\b", "[REDACTED:AADHAAR]"),
+    (r"\b\d{12}\b", "[REDACTED:AADHAAR]"),
+    (r"\b[A-Z]{5}\d{4}[A-Z]\b", "[REDACTED:PAN]"),
+    (r"\b\+?91\s?\d{5}\s?\d{5}\b", "[REDACTED:PHONE]"),
+    (r"\b\d{10}\b", "[REDACTED:PHONE]"),
+    (r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b", "[REDACTED:EMAIL]"),
+)
 
 
 def load_public_key_from_env(
@@ -67,6 +78,38 @@ def tamper_bundle(bundle: ReproducibilityBundle) -> ReproducibilityBundle:
                 first.get("verification_cost_usd", 0.0)
             ) + 0.01
     return ReproducibilityBundle.model_validate(data)
+
+
+def mask_pii_for_display(text: str) -> str:
+    """Redact Indian PII identifiers from a string for safe dashboard display."""
+
+    result = text
+    for pattern, replacement in _DISPLAY_PII_PATTERNS:
+        result = re.sub(pattern, replacement, result)
+    return result
+
+
+def format_verdict(verdict: str | None) -> str:
+    """Return a human-readable, color-safe label for a verdict value."""
+
+    if verdict is None or verdict == "-":
+        return "⚪ unknown"
+    labels = {
+        "VERIFIED": "✅ VERIFIED",
+        "FALSIFIED": "❌ FALSIFIED",
+        "CALIBRATED_ABSTENTION": "⚖️ ABSTENTION",
+        "HUMAN_REVIEW_REQUIRED": "👁️ HUMAN REVIEW",
+    }
+    return labels.get(verdict, verdict)
+
+
+def _mask_row_for_display(row: dict[str, Any]) -> dict[str, Any]:
+    """Return a display-safe copy of a dashboard row with PII redacted."""
+
+    masked = dict(row)
+    masked["task_id"] = mask_pii_for_display(str(row.get("task_id", "")))
+    masked["bundle_id"] = mask_pii_for_display(str(row.get("bundle_id", "")))
+    return masked
 
 
 def load_bundle_directory(
@@ -210,6 +253,7 @@ def main() -> None:
     default_dir = os.environ.get(BUNDLES_DIR_ENV, str(DEFAULT_BUNDLES_DIR))
     bundles_dir = st.sidebar.text_input("Bundles directory", value=default_dir)
     refresh = st.sidebar.button("Reload bundles")
+    mask_pii_display = st.sidebar.checkbox("Mask PII in display", value=True)
     if refresh:
         st.rerun()
 
@@ -232,10 +276,18 @@ def main() -> None:
         )
 
     if not bundles:
-        st.info(
-            f"No parsed proof packs found in `{bundles_dir}`. "
-            "Run the audit/pilot runner to generate `bundles/*.json`."
-        )
+        if load_errors:
+            st.error(
+                f"Could not load bundles from `{bundles_dir}`. "
+                f"{len(load_errors)} file(s) failed to parse."
+            )
+            for error in load_errors:
+                st.caption(f"{error['path']}: {error['error']}")
+        else:
+            st.info(
+                f"No parsed proof packs found in `{bundles_dir}`. "
+                "Run the audit/pilot runner to generate `bundles/*.json`."
+            )
         return
 
     data = build_dashboard_data(bundles, public_key=public_key)
@@ -266,7 +318,7 @@ def main() -> None:
     st.subheader("Proof packs")
     display_rows = [
         {
-            **row,
+            **(_mask_row_for_display(row) if mask_pii_display else row),
             "signature_valid": _format_signature(row["signature_valid"]),
             "fail_at_k": round(row["fail_at_k"], 4),
             "calibration_score": round(row["calibration_score"], 4),
@@ -277,10 +329,44 @@ def main() -> None:
                 if row["cost_ratio"] != float("inf")
                 else "inf"
             ),
+            "verdict_label": format_verdict(row["majority_verdict"]),
         }
         for row in data["rows"]
     ]
     st.dataframe(display_rows, use_container_width=True)
+
+    st.subheader("Bundle details")
+    for row in data["rows"]:
+        bundle = next(
+            b for b in bundles if b.bundle_id == row["bundle_id"]
+        )
+        with st.expander(
+            f"{row['bundle_id']} — {format_verdict(row['majority_verdict'])} "
+            f"({row['n_trials']} trials)"
+        ):
+            detail_rows = []
+            for trial in bundle.trials:
+                witness = trial.witness
+                witness_summary = "-"
+                if witness is not None:
+                    payload = mask_pii_for_display(
+                        str(witness.payload)
+                    ) if mask_pii_display else str(witness.payload)
+                    witness_summary = (
+                        f"tier={witness.deterministic_tier}, "
+                        f"type={witness.witness_type}, payload={payload[:120]}"
+                    )
+                detail_rows.append(
+                    {
+                        "trial_index": trial.trial_index,
+                        "seed": trial.seed,
+                        "verdict": format_verdict(trial.verdict.value),
+                        "verification_cost_usd": trial.verification_cost_usd,
+                        "generation_cost_usd": trial.generation_cost_usd,
+                        "witness": witness_summary,
+                    }
+                )
+            st.dataframe(detail_rows, use_container_width=True)
 
     _render_comparisons(data["comparisons"])
 

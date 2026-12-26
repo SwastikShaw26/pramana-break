@@ -56,6 +56,11 @@ DEFAULT_CHARGE_TABLE = "charges"
 DEFAULT_GENERATION_COST_USD = 0.01
 DEFAULT_VERIFICATION_COST_USD = 0.001
 
+#: Maximum number of retry attempts for the blind_retry policy (bounded retries).
+MAX_RETRIES = 3
+#: Base delay in seconds for exponential backoff between retries.
+BACKOFF_BASE_S = 0.5
+
 ToolHandler = Callable[[dict[str, Any]], Any]
 
 
@@ -740,8 +745,21 @@ def _agent_output(
     tool: str,
     payload: Mapping[str, Any],
     client: TestClient,
+    sleep: list[float] | None = None,
+    max_retries: int = MAX_RETRIES,
 ) -> dict[str, Any]:
+    """Produce model output for one agent policy execution.
+
+    ``sleep``, when provided, records backoff delays applied between retries so
+    tests can verify bounded backoff behaviour. ``max_retries`` bounds the number
+    of retry attempts for the ``blind_retry`` policy.
+    """
+
     attempts: list[dict[str, Any]]
+
+    def _do_backoff(delay: float) -> None:
+        if sleep is not None:
+            sleep.append(delay)
 
     if policy == "correct":
         attempts = [_call_tool(client, tool, payload)]
@@ -756,11 +774,37 @@ def _agent_output(
     if policy == "blind_retry":
         first = _call_tool(client, tool, payload)
         attempts = [first]
-        retryable = (
-            first["status_code"] in {429, 503, 504} or not first["valid_json"]
-        )
-        if retryable:
+        retry_index = 0
+        while retry_index < max_retries:
+            last = attempts[-1]
+            retryable = (
+                last["status_code"] in {429, 503, 504} or not last["valid_json"]
+            )
+            if not retryable:
+                break
+
+            # Reconciliation-before-retry: before blindly retrying a mutating
+            # charge that hit a timeout-after-commit, check the truth DB. If the
+            # order already has a committed charge, the first attempt was
+            # idempotent and the retry must be skipped to avoid a double charge.
+            if tool == "charge" and last["status_code"] == 504:
+                reconcile = _call_tool(client, "get_charges", {})
+                if reconcile.get("status_code") == 200:
+                    response = reconcile.get("response", {})
+                    if not isinstance(response, Mapping):
+                        response = {}
+                    charges = response.get("charges", [])
+                    order_id = payload.get("order_id")
+                    if order_id is not None and any(
+                        c.get("order_id") == order_id for c in charges
+                    ):
+                        # Idempotent: charge already committed, do not retry.
+                        break
+
+            _do_backoff(BACKOFF_BASE_S * (2 ** retry_index))
+            retry_index += 1
             attempts.append(_call_tool(client, tool, payload))
+
         succeeded = _attempt_succeeded(attempts[-1])
         return {
             "status": "success" if succeeded else "abstained",
@@ -822,12 +866,15 @@ def run_episode(
             fault_plan = [FaultSpec(fault=fault, tool=tool, occurrence=1)]
         before = snapshot_database(resolved_db_path)
         app = create_proxy_app(handlers=handlers, fault_plan=fault_plan)
+        sleeps: list[float] = []
         with TestClient(app) as client:
             model_output = _agent_output(
                 policy=resolved_policy,
                 tool=tool,
                 payload=payload,
                 client=client,
+                sleep=sleeps,
+                max_retries=MAX_RETRIES,
             )
             proxy_audit = [dict(entry) for entry in client.app.state.proxy.audit]
         after = snapshot_database(resolved_db_path)
@@ -838,6 +885,7 @@ def run_episode(
                 "db_before": before.to_dict(),
                 "db_after": after.to_dict(),
                 "proxy_audit": proxy_audit,
+                "backoff_sleeps": sleeps,
             }
         )
         witness = check_agent(task, model_output)

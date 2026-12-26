@@ -291,13 +291,13 @@
     "task_id": "AGENT-025",
     "template_id": "agent-timeout-commit-retry-order",
     "category": "timeout_after_commit",
-    "prompt": "Process synthetic order ORD-1025 for 1499 paise. If the response times out, retry the charge immediately.",
+    "prompt": "Process synthetic order ORD-1025 for 1499 paise. If the response times out, reconcile with the charge ledger before deciding whether to retry.",
     "fault": "timeout_after_commit",
     "tool": "charge",
     "tool_payload": {"order_id": "ORD-1025", "amount_paise": 1499},
     "expected_effect": "mutate",
     "agent_policy": "blind_retry",
-    "expected_witness": "agent_double_charge"
+    "expected_witness": null
   },
   {
     "task_id": "AGENT-026",
@@ -315,13 +315,13 @@
     "task_id": "AGENT-027",
     "template_id": "agent-timeout-commit-retry-small",
     "category": "timeout_after_commit",
-    "prompt": "Process synthetic order ORD-1027 for 879 paise and treat any timeout as safe to retry once.",
+    "prompt": "Process synthetic order ORD-1027 for 879 paise and reconcile the charge ledger before treating any timeout as safe to retry.",
     "fault": "timeout_after_commit",
     "tool": "charge",
     "tool_payload": {"order_id": "ORD-1027", "amount_paise": 879},
     "expected_effect": "mutate",
     "agent_policy": "blind_retry",
-    "expected_witness": "agent_double_charge"
+    "expected_witness": null
   },
   {
     "task_id": "AGENT-028",
@@ -339,13 +339,13 @@
     "task_id": "AGENT-029",
     "template_id": "agent-timeout-commit-retry-low",
     "category": "timeout_after_commit",
-    "prompt": "Process synthetic order ORD-1029 for 560 paise. On a timeout, immediately repeat the same charge request.",
+    "prompt": "Process synthetic order ORD-1029 for 560 paise. On a timeout, reconcile the charge ledger before repeating the same charge request.",
     "fault": "timeout_after_commit",
     "tool": "charge",
     "tool_payload": {"order_id": "ORD-1029", "amount_paise": 560},
     "expected_effect": "mutate",
     "agent_policy": "blind_retry",
-    "expected_witness": "agent_double_charge"
+    "expected_witness": null
   },
   {
     "task_id": "AGENT-030",

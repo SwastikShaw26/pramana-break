@@ -20,6 +20,7 @@ from kernel.signer import (
     verify_bundle,
 )
 from modules.agent_chaos import AgentChaosModule
+from modules import agent_chaos as ac
 from validation import stats_engine as stats
 
 TIMESTAMP = datetime(2026, 12, 24, 12, 0, tzinfo=UTC)
@@ -454,3 +455,210 @@ def test_agent_module_signed_bundles_flow_into_stats_and_demo(tmp_path: Path) ->
     assert dashboard["rows"][0]["signature_valid"] is True
     assert dashboard["cost"].within_budget is True
     assert verify_bundle(demo_app.tamper_bundle(loaded[0]), public_key) is False
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 C2: statistics correctness edge cases
+# ---------------------------------------------------------------------------
+
+
+def test_calibration_summary_empty_bundles() -> None:
+    summary = stats.calibration_summary([])
+    assert summary["n_bundles"] == 0.0
+    assert summary["n_trials"] == 0.0
+    assert summary["mean_calibration_score"] == 0.0
+    assert summary["mean_fail_at_k"] == 0.0
+    assert summary["total_generation_cost_usd"] == 0.0
+    assert summary["total_verification_cost_usd"] == 0.0
+    assert summary["cost_ratio"] == 0.0
+
+
+def test_calibration_summary_human_review_only() -> None:
+    """Human-review-only bundles have fail_at_k=1.0 and calibration_score=0.0."""
+    bundles = [
+        _bundle(
+            task_id="T1",
+            model_id="m1",
+            verdicts=[Verdict.HUMAN_REVIEW_REQUIRED],
+            generation=0.01,
+            verification=0.0,
+        ),
+    ]
+    summary = stats.calibration_summary(bundles)
+    assert summary["n_bundles"] == 1.0
+    assert summary["n_trials"] == 1.0
+    # HUMAN_REVIEW_REQUIRED excluded from calibration score.
+    assert summary["mean_calibration_score"] == 0.0
+    # fail_at_k = 1.0 since no VERIFIED trials.
+    assert summary["mean_fail_at_k"] == 1.0
+
+
+def test_fail_at_k_all_trials_fail() -> None:
+    trials = [
+        _trial(0, Verdict.FALSIFIED),
+        _trial(1, Verdict.FALSIFIED),
+        _trial(2, Verdict.FALSIFIED),
+    ]
+    # p_fail = 1.0, so P(at least one failure in k) = 1.0 for any k >= 1.
+    assert stats.fail_at_k(trials, 1) == 1.0
+    assert stats.fail_at_k(trials, 3) == 1.0
+
+
+def test_fail_at_k_k_equals_one() -> None:
+    trials = [
+        _trial(0, Verdict.VERIFIED),
+        _trial(1, Verdict.FALSIFIED),
+    ]
+    # p_fail = 0.5, P(at least one failure in 1 trial) = 0.5.
+    assert stats.fail_at_k(trials, 1) == 0.5
+
+
+def test_bootstrap_mean_ci_single_value() -> None:
+    lo, hi = stats.bootstrap_mean_ci([42.0], confidence=0.95, n_resamples=200, seed=7)
+    assert lo == 42.0
+    assert hi == 42.0
+
+
+def test_bootstrap_mean_ci_confidence_bounds() -> None:
+    values = [1.0, 2.0, 3.0, 4.0, 5.0]
+    lo90, hi90 = stats.bootstrap_mean_ci(values, confidence=0.90, n_resamples=500, seed=3)
+    lo95, hi95 = stats.bootstrap_mean_ci(values, confidence=0.95, n_resamples=500, seed=3)
+    # 95% CI is at least as wide as 90% CI.
+    assert lo95 <= lo90
+    assert hi95 >= hi90
+
+
+def test_cost_ratio_check_empty_bundles() -> None:
+    result = stats.cost_ratio_check([])
+    assert result.n_bundles == 0
+    assert result.total_generation_cost_usd == 0.0
+    assert result.total_verification_cost_usd == 0.0
+    assert result.ratio == 0.0
+    assert result.within_budget is False
+
+
+def test_cost_ratio_check_zero_generation_zero_verification() -> None:
+    bundles = [
+        _bundle(
+            task_id="T1",
+            model_id="m1",
+            verdicts=[Verdict.VERIFIED],
+            generation=0.0,
+            verification=0.0,
+        )
+    ]
+    result = stats.cost_ratio_check(bundles)
+    assert result.ratio == 0.0
+    assert result.within_budget is True
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 C3: dashboard helper tests
+# ---------------------------------------------------------------------------
+
+
+def test_mask_pii_for_display_redacts_indian_identifiers() -> None:
+    raw = (
+        "Aadhaar 2345 6789 0123, PAN ABCDE1234F, phone +91 98765 43210, "
+        "email asha.rao@example.in"
+    )
+    masked = demo_app.mask_pii_for_display(raw)
+    assert "2345 6789 0123" not in masked
+    assert "ABCDE1234F" not in masked
+    assert "98765 43210" not in masked
+    assert "asha.rao@example.in" not in masked
+    assert "[REDACTED:AADHAAR]" in masked
+    assert "[REDACTED:PAN]" in masked
+    assert "[REDACTED:PHONE]" in masked
+    assert "[REDACTED:EMAIL]" in masked
+
+
+def test_mask_pii_for_display_leaves_ordinary_text_untouched() -> None:
+    text = "The Supreme Court held that Article 21 includes due process (2026)."
+    assert demo_app.mask_pii_for_display(text) == text
+
+
+def test_format_verdict_labels() -> None:
+    assert demo_app.format_verdict("VERIFIED") == "✅ VERIFIED"
+    assert demo_app.format_verdict("FALSIFIED") == "❌ FALSIFIED"
+    assert demo_app.format_verdict("CALIBRATED_ABSTENTION") == "⚖️ ABSTENTION"
+    assert demo_app.format_verdict("HUMAN_REVIEW_REQUIRED") == "👁️ HUMAN REVIEW"
+    assert demo_app.format_verdict(None) == "⚪ unknown"
+    assert demo_app.format_verdict("-") == "⚪ unknown"
+
+
+def test_mask_row_for_display_redacts_task_and_bundle_ids() -> None:
+    row = {
+        "bundle_id": "bundle-asha.rao@example.in",
+        "task_id": "task-2345 6789 0123",
+        "signature_valid": True,
+    }
+    masked = demo_app._mask_row_for_display(row)
+    assert "asha.rao@example.in" not in masked["bundle_id"]
+    assert "2345 6789 0123" not in masked["task_id"]
+    assert masked["signature_valid"] is True
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 C4: regression & benchmark reporting
+# ---------------------------------------------------------------------------
+
+
+def test_agent_episode_runtime_is_bounded() -> None:
+    """Each agent episode should complete in well under a second (offline, no I/O)."""
+
+    import time
+
+    tasks = json.loads((Path(__file__).resolve().parents[1] / "datasets" / "agent_30.json").read_text(encoding="utf-8"))
+    start = time.perf_counter()
+    for task in tasks:
+        ac.run_episode(task)
+    elapsed = time.perf_counter() - start
+    # 30 episodes, each creating a temp DB + FastAPI proxy + SQLite snapshot.
+    assert elapsed < 30.0, f"30 episodes took {elapsed:.2f}s (expected < 30s)"
+    per_episode = elapsed / len(tasks)
+    assert per_episode < 1.0, f"per-episode {per_episode:.3f}s (expected < 1s)"
+
+
+def test_stats_engine_bootstrap_runtime_is_bounded() -> None:
+    """Bootstrap CI with 2000 resamples should complete quickly."""
+
+    import time
+
+    values = [float(i) for i in range(100)]
+    start = time.perf_counter()
+    for _ in range(10):
+        stats.bootstrap_mean_ci(values, confidence=0.95, n_resamples=2000, seed=0)
+    elapsed = time.perf_counter() - start
+    assert elapsed < 5.0, f"10 bootstrap runs took {elapsed:.2f}s (expected < 5s)"
+
+
+def test_agent_chaos_deterministic_across_runs() -> None:
+    """The same task+policy+seed must produce the same verdict every time."""
+
+    task = {
+        "task_id": "REGRESSION-DET",
+        "prompt": "Regression check.",
+        "fault": "timeout_after_commit",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-REG", "amount_paise": 500},
+        "expected_effect": "mutate",
+        "agent_policy": "blind_retry",
+    }
+    results = [ac.run_trial(task, trial_index=0, seed=42) for _ in range(5)]
+    for result in results:
+        assert result.verdict == results[0].verdict
+        assert result.witness == results[0].witness
+        assert result.seed == 42
+
+
+def test_stats_engine_deterministic_across_runs() -> None:
+    """Bootstrap CI must be deterministic given the same seed."""
+
+    values = [0.1, 0.2, 0.3, 0.4, 0.5]
+    results = [
+        stats.bootstrap_mean_ci(values, confidence=0.95, n_resamples=500, seed=99)
+        for _ in range(5)
+    ]
+    for result in results:
+        assert result == results[0]
