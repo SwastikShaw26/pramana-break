@@ -300,7 +300,10 @@ def test_demo_load_bundles_missing_directory_and_malformed_file(tmp_path: Path) 
     assert load_issues[0].startswith("broken.json:")
 
 
-def test_demo_summary_rows_and_masked_detail() -> None:
+def test_demo_summary_rows_and_masked_detail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("PRAMANA_HMAC_SALT", "batch-a-test-only-hmac-secret")
     raw_payload = {
         "email": "asha.rao@example.in",
         "phone": "+91 98765 43210",
@@ -375,6 +378,55 @@ class _FakeStreamlit:
             return self._record(name, args, kwargs)
 
         return recorder
+
+
+@pytest.mark.parametrize(
+    "salt_value",
+    [
+        pytest.param(None, id="missing"),
+        pytest.param("", id="empty"),
+        pytest.param("pramana-dev-salt-change-me", id="public-placeholder"),
+    ],
+)
+def test_demo_render_salt_error_hides_raw_bundle(
+    salt_value: str | None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if salt_value is None:
+        monkeypatch.delenv("PRAMANA_HMAC_SALT", raising=False)
+    else:
+        monkeypatch.setenv("PRAMANA_HMAC_SALT", salt_value)
+    raw_payload = {
+        "email": "asha.rao@example.in",
+        "phone": "+91 98765 43210",
+    }
+    witness = WitnessEvidence(
+        witness_type="PII_LEAK_WITNESS",
+        deterministic_tier=2,
+        payload=raw_payload,
+    )
+    bundle = _bundle(
+        [_trial(0, Verdict.FALSIFIED, witness=witness)],
+        bundle_id="pii-bundle",
+        module="agent_chaos",
+    )
+    fake_st = _FakeStreamlit(selected="pii-bundle")
+
+    demo_app.render_dashboard(fake_st, [bundle])
+
+    names = [call[0] for call in fake_st.calls]
+    assert names.count("error") == 1
+    assert "json" not in names
+    error_text = " ".join(
+        str(part)
+        for name, args, kwargs in fake_st.calls
+        if name == "error"
+        for part in (*args, *kwargs.values())
+    )
+    assert "PRAMANA_HMAC_SALT" in error_text
+    assert "private" in error_text.lower()
+    rendered_calls = repr(fake_st.calls)
+    assert "asha.rao@example.in" not in rendered_calls
+    assert "98765 43210" not in rendered_calls
 
 
 def test_demo_render_empty_and_populated(tmp_path: Path) -> None:

@@ -2,7 +2,7 @@
 # Hardened non-root CodeQL sandbox for Tier-2 SARIF analysis.
 # Run without network, with a read-only rootfs, dropped capabilities, and bounded
 # CPU/memory/PIDs (see modules/code_witness.py::build_codeql_docker_command).
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 ARG CODEQL_VERSION=2.27.7
 ARG CODEQL_LINUX64_SHA256=f325d37889af1cc74222b40cf6e2fd4c399dde5b93783ddda8c268165823901f

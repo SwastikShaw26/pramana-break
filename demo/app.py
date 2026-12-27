@@ -14,7 +14,7 @@ from typing import Any
 
 from kernel import runner
 from kernel.schema import ReproducibilityBundle
-from kernel.signer import mask_bundle_pii
+from kernel.signer import PIISaltError, mask_bundle_pii
 from validation.stats_engine import calibration_summary
 
 DEFAULT_BUNDLE_DIR = Path("bundles")
@@ -133,7 +133,16 @@ def render_dashboard(
         (bundle for bundle in bundles if bundle.bundle_id == selected_id), bundles[0]
     )
     st.subheader(f"Bundle {selected.bundle_id}")
-    st.json(bundle_detail(selected))
+    try:
+        detail = bundle_detail(selected)
+    except PIISaltError:
+        st.error(
+            "PII masking is unavailable. Configure a valid private "
+            "PRAMANA_HMAC_SALT environment variable before viewing bundle "
+            "details. Raw bundle contents were not displayed."
+        )
+        return
+    st.json(detail)
 
 
 def main(bundle_dir: str | Path | None = None) -> None:

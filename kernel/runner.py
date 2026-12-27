@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import uuid
 from collections.abc import Mapping
 from datetime import UTC, datetime
@@ -22,6 +23,12 @@ from kernel.schema import ReproducibilityBundle, TrialOutcome
 from kernel.signer import mask_bundle_pii, sign_bundle
 
 DEFAULT_BUNDLES_DIR = Path("bundles")
+_SAFE_BUNDLE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+_WINDOWS_RESERVED_BASENAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{index}" for index in range(1, 10)}
+    | {f"LPT{index}" for index in range(1, 10)}
+)
 
 
 @runtime_checkable
@@ -197,6 +204,18 @@ def load_bundle(path: str | Path) -> ReproducibilityBundle:
     )
 
 
+def _validate_bundle_name(value: str, *, field: str) -> str:
+    if not isinstance(value, str) or not value:
+        raise ValueError(f"{field} must be a non-empty safe filename")
+    if value.endswith(".") or not _SAFE_BUNDLE_NAME_RE.fullmatch(value):
+        raise ValueError(
+            f"{field} must be a single safe filename without path separators"
+        )
+    if value.split(".", 1)[0].upper() in _WINDOWS_RESERVED_BASENAMES:
+        raise ValueError(f"{field} must not use a reserved filename")
+    return value
+
+
 def save_bundle(
     bundle: ReproducibilityBundle,
     output_dir: str | Path = DEFAULT_BUNDLES_DIR,
@@ -210,11 +229,31 @@ def save_bundle(
     If ``mask_pii`` is true the bundle is masked before writing, which clears
     ``signature_hex`` (re-sign before exporting if a signature is required).
     """
+    bundle_id = _validate_bundle_name(bundle.bundle_id, field="bundle_id")
+    safe_filename = (
+        _validate_bundle_name(filename, field="filename")
+        if filename is not None
+        else f"{bundle_id}.json"
+    )
+    directory = Path(output_dir)
+    target = directory / safe_filename
+    try:
+        resolved_directory = directory.resolve(strict=False)
+        resolved_target = target.resolve(strict=False)
+    except (OSError, RuntimeError) as exc:
+        raise ValueError("bundle destination path could not be safely resolved") from exc
+    try:
+        relative_target = resolved_target.relative_to(resolved_directory)
+    except ValueError as exc:
+        raise ValueError("bundle destination escapes the output directory") from exc
+    if relative_target.parts != (safe_filename,):
+        raise ValueError(
+            "bundle destination must resolve directly inside the output directory"
+        )
+
     to_save = bundle
     if mask_pii:
         to_save = mask_bundle_pii(bundle, salt=salt)  # type: ignore[assignment]
-    directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
-    target = directory / (filename or f"{to_save.bundle_id}.json")
-    target.write_text(bundle_to_json(to_save), encoding="utf-8")
+    resolved_target.write_text(bundle_to_json(to_save), encoding="utf-8")
     return target

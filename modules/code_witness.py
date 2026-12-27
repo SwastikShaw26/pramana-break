@@ -52,6 +52,7 @@ NPM_URL_TEMPLATE = "https://registry.npmjs.org/{package}"
 DEFAULT_REGISTRY_CACHE = Path(".llm_cache/registry_cache.json")
 SUSPICIOUS_PACKAGE_AGE_DAYS = 7
 REGISTRY_TIMEOUT_SECONDS = 10.0
+REGISTRY_CACHE_TTL_SECONDS = 24 * 60 * 60
 
 _PYTHON_FENCE_LANGS = frozenset({"", "python", "py", "python3"})
 _JS_FENCE_LANGS = frozenset(
@@ -198,6 +199,13 @@ class RegistryLookup:
     cached: bool = False
 
 
+def _normalize_utc(value: datetime | None) -> datetime:
+    current = value if value is not None else datetime.now(UTC)
+    if current.tzinfo is None:
+        return current.replace(tzinfo=UTC)
+    return current.astimezone(UTC)
+
+
 class _RegistryCache:
     """Small JSON-backed cache for registry lookups."""
 
@@ -218,16 +226,34 @@ class _RegistryCache:
                     if isinstance(value, dict)
                 }
 
-    def get(self, key: str) -> dict[str, Any] | None:
+    def get(
+        self, key: str, *, now: datetime | None = None
+    ) -> dict[str, Any] | None:
         if not self.enabled:
             return None
         entry = self.entries.get(key)
-        return entry if isinstance(entry, dict) else None
+        if not isinstance(entry, dict):
+            return None
+        fetched_at = entry.get("fetched_at")
+        if not isinstance(fetched_at, str):
+            return None
+        fetched = _parse_iso_datetime(fetched_at, require_timezone=True)
+        if fetched is None:
+            return None
+        age_seconds = (_normalize_utc(now) - fetched).total_seconds()
+        if age_seconds < 0 or age_seconds >= REGISTRY_CACHE_TTL_SECONDS:
+            return None
+        return entry
 
-    def put(self, key: str, value: dict[str, Any]) -> None:
+    def put(
+        self, key: str, value: dict[str, Any], *, now: datetime | None = None
+    ) -> None:
         if not self.enabled:
             return
-        self.entries[key] = value
+        self.entries[key] = {
+            **value,
+            "fetched_at": _normalize_utc(now).isoformat(),
+        }
         self._dirty = True
 
     def save(self) -> None:
@@ -243,7 +269,9 @@ class _RegistryCache:
             return
 
 
-def _parse_iso_datetime(value: str) -> datetime | None:
+def _parse_iso_datetime(
+    value: str, *, require_timezone: bool = False
+) -> datetime | None:
     text = value.strip()
     if not text:
         return None
@@ -254,6 +282,8 @@ def _parse_iso_datetime(value: str) -> datetime | None:
     except ValueError:
         return None
     if parsed.tzinfo is None:
+        if require_timezone:
+            return None
         parsed = parsed.replace(tzinfo=UTC)
     return parsed.astimezone(UTC)
 
@@ -310,9 +340,10 @@ def _lookup_registry(
     *,
     client: httpx.Client,
     cache: _RegistryCache,
+    now: datetime | None = None,
 ) -> RegistryLookup:
     cache_key = f"{ecosystem}:{package}"
-    cached = cache.get(cache_key)
+    cached = cache.get(cache_key, now=now)
     if cached is not None:
         first_published = cached.get("first_published")
         status_code = cached.get("status_code")
@@ -343,6 +374,7 @@ def _lookup_registry(
         cache.put(
             cache_key,
             {"exists": False, "status_code": 404, "first_published": None},
+            now=now,
         )
         return lookup
     if status != 200:
@@ -382,6 +414,7 @@ def _lookup_registry(
     cache.put(
         cache_key,
         {"exists": True, "status_code": 200, "first_published": first_iso},
+        now=now,
     )
     return lookup
 
@@ -501,7 +534,11 @@ def _check_slopsquatting(
         for ecosystem, packages in packages_by_ecosystem:
             for package in packages:
                 lookup = _lookup_registry(
-                    ecosystem, package, client=http_client, cache=cache
+                    ecosystem,
+                    package,
+                    client=http_client,
+                    cache=cache,
+                    now=now,
                 )
                 evidence = _evidence_from_lookup(lookup, now=now)
                 if evidence is not None:
@@ -769,6 +806,8 @@ def build_docker_command(
             "64",
             "--memory",
             "256m",
+            "--memory-swap",
+            "256m",
             "--cpus",
             "1",
             "--tmpfs",
@@ -876,6 +915,72 @@ def _extract_failure_summary(output: str) -> str | None:
             if match:
                 return line.strip()[:1000]
     return None
+
+
+_PYTEST_SUMMARY_COUNT = (
+    r"\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)"
+)
+_PYTEST_SUMMARY_LINE_RE = re.compile(
+    rf"^(?:=+\s*)?{_PYTEST_SUMMARY_COUNT}(?:,\s*{_PYTEST_SUMMARY_COUNT})*"
+    r"(?:\s+in\s+\d+(?:\.\d+)?s)?(?:\s*\([^)]*\))?(?:\s*=+)?$",
+    re.IGNORECASE,
+)
+_PYTEST_NO_TESTS_LINE_RE = re.compile(
+    r"^(?:=+\s*)?no tests ran(?:\s+in\s+\d+(?:\.\d+)?s)?(?:\s*=+)?$",
+    re.IGNORECASE,
+)
+_PYTEST_SUMMARY_COUNT_RE = re.compile(
+    r"\b(\d+)\s+(passed|failed|errors?|skipped|xfailed|xpassed|deselected|warnings?)\b",
+    re.IGNORECASE,
+)
+
+
+def _require_confirmed_pytest_completion(
+    *,
+    stdout: str,
+    stderr: str,
+    returncode: int,
+    timeout: float,
+    image: str,
+    harness_filename: str,
+    cleanup: Mapping[str, Any],
+) -> None:
+    """Require a pytest summary proving at least one test passed cleanly."""
+    output = "\n".join(part for part in (stdout, stderr) if part)
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    reason = "missing or invalid pytest completion summary"
+    for line in reversed(lines):
+        if _PYTEST_NO_TESTS_LINE_RE.match(line):
+            reason = "pytest reported no tests ran"
+            break
+        if not _PYTEST_SUMMARY_LINE_RE.match(line):
+            continue
+        counts: dict[str, int] = {}
+        for match in _PYTEST_SUMMARY_COUNT_RE.finditer(line):
+            token = match.group(2).lower()
+            if token == "warnings":
+                token = "warning"
+            elif token == "errors":
+                token = "error"
+            counts[token] = counts.get(token, 0) + int(match.group(1))
+        if counts.get("passed", 0) < 1:
+            reason = "pytest summary reported no passed tests"
+            break
+        if counts.get("failed", 0) or counts.get("error", 0):
+            reason = "pytest summary reported failed or error tests"
+            break
+        return
+    raise _pbt_execution_error(
+        "pbt_unconfirmed_completion",
+        f"Pytest exited 0 without confirmed test completion: {reason}",
+        returncode=returncode,
+        stdout=stdout,
+        stderr=stderr,
+        timeout=timeout,
+        image=image,
+        harness_filename=harness_filename,
+        cleanup=cleanup,
+    )
 
 
 def _output_text(value: Any) -> str:
@@ -1217,6 +1322,15 @@ def check_docker_pbt(
                     "cleanup": cleanup_record,
                 },
             )
+        _require_confirmed_pytest_completion(
+            stdout=stdout,
+            stderr=stderr,
+            returncode=returncode,
+            timeout=timeout,
+            image=image,
+            harness_filename=harness_filename,
+            cleanup=cleanup_record,
+        )
         return None
     if not cleanup_record.get("removed"):
         raise SandboxUnavailableError(
@@ -1610,6 +1724,8 @@ def build_codeql_docker_command(
             "128",
             "--memory",
             "2g",
+            "--memory-swap",
+            "2g",
             "--cpus",
             "1",
             "--tmpfs",
@@ -1879,14 +1995,15 @@ def check_codeql(
     """Run the Tier-2 CodeQL check for one candidate file in the Docker sandbox."""
     if not candidate_code or not candidate_code.strip():
         return None
-    ql_lang = _infer_codeql_language(filename, language)
+    normalized_filename = _validate_relative_filename(filename)
+    ql_lang = _infer_codeql_language(normalized_filename, language)
     results = run_codeql_batch(
-        {filename: candidate_code},
+        {normalized_filename: candidate_code},
         language=ql_lang,
         timeout=timeout,
         runner=runner,
     )
-    findings = results.get(filename, [])
+    findings = results.get(normalized_filename, [])
     return findings[0] if findings else None
 
 
@@ -2013,6 +2130,33 @@ def run_trial(
     for diagnostic in registry_diagnostics:
         diagnostics.append(("SLOPSQUATTING_DIAGNOSTIC", 0, diagnostic))
 
+    if not explicit_code:
+        diagnostics.append(
+            (
+                "CANDIDATE_CODE_DIAGNOSTIC",
+                0,
+                {
+                    "kind": "missing_candidate_code",
+                    "tool": "code_witness",
+                    "message": (
+                        "No explicit candidate code was provided; human review "
+                        "is required before verification"
+                    ),
+                    "expected_keys": [
+                        "candidate_code",
+                        "code",
+                        "response",
+                        "model_output",
+                    ],
+                },
+            )
+        )
+        return _diagnostic_outcome(
+            trial_index=trial_index,
+            seed=seed,
+            diagnostics=diagnostics,
+        )
+
     # Tier 1: hardened Docker Hypothesis PBT.
     property_test_code = task.get("property_test_code")
     if isinstance(property_test_code, str) and property_test_code.strip():
@@ -2050,16 +2194,44 @@ def run_trial(
                 if isinstance(entry_point, str) and entry_point.isidentifier()
                 else default_name
             )
+        codeql_diagnostic: dict[str, Any] | None = None
         try:
-            evidence = check_codeql(
-                explicit_code,
-                filename=filename,
-                language=language,
-                runner=resolved_codeql_runner,
-            )
-        except CheckerDiagnosticError as exc:
-            diagnostics.append(("CODEQL_DIAGNOSTIC", 2, exc.diagnostic))
+            safe_filename = _validate_relative_filename(filename)
+        except ValueError as exc:
+            codeql_diagnostic = {
+                "kind": "codeql_invalid_input",
+                "tool": "codeql",
+                "field": "filename",
+                "message": str(exc),
+                "filename": filename,
+                "language": language,
+            }
+        else:
+            try:
+                safe_language = _infer_codeql_language(safe_filename, language)
+            except ValueError as exc:
+                codeql_diagnostic = {
+                    "kind": "codeql_invalid_input",
+                    "tool": "codeql",
+                    "field": "language",
+                    "message": str(exc),
+                    "filename": safe_filename,
+                    "language": language,
+                }
+        if codeql_diagnostic is not None:
+            diagnostics.append(("CODEQL_DIAGNOSTIC", 2, codeql_diagnostic))
             evidence = None
+        else:
+            try:
+                evidence = check_codeql(
+                    explicit_code,
+                    filename=safe_filename,
+                    language=safe_language,
+                    runner=resolved_codeql_runner,
+                )
+            except CheckerDiagnosticError as exc:
+                diagnostics.append(("CODEQL_DIAGNOSTIC", 2, exc.diagnostic))
+                evidence = None
         if evidence is not None:
             return TrialOutcome(
                 trial_index=trial_index,
