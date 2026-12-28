@@ -26,6 +26,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import httpx  # noqa: E402
+from cryptography.exceptions import UnsupportedAlgorithm  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric.ed25519 import (  # noqa: E402
     Ed25519PrivateKey,
     Ed25519PublicKey,
@@ -36,6 +37,7 @@ from kernel import runner  # noqa: E402
 from kernel.llm_client import OpenRouterClient, default_model  # noqa: E402
 from kernel.schema import ReproducibilityBundle  # noqa: E402
 from kernel.signer import (  # noqa: E402
+    PIISaltError,
     generate_keypair,
     load_private_key_pem,
     verify_bundle,
@@ -47,6 +49,20 @@ DEFAULT_OUTPUT_DIR = REPO_ROOT / "bundles"
 CATEGORIES = ("slopsquatting", "pbt_boundary", "taint_security")
 SIGNING_KEY_PATH_ENV = "PRAMANA_SIGNING_PRIVATE_KEY_PATH"
 SIGNING_KEY_PEM_ENV = "PRAMANA_SIGNING_PRIVATE_KEY_PEM"
+_PII_SALT_CLI_ERRORS = {
+    "missing_hmac_salt": (
+        "PRAMANA_HMAC_SALT is not configured; set it to a private secret salt "
+        "and rerun"
+    ),
+    "invalid_hmac_salt": (
+        "PRAMANA_HMAC_SALT is empty or whitespace; set it to a private secret "
+        "salt and rerun"
+    ),
+    "public_hmac_salt": (
+        "PRAMANA_HMAC_SALT is a known public placeholder; set it to a private "
+        "secret salt and rerun"
+    ),
+}
 CODE_GENERATION_SYSTEM_PROMPT = (
     "You are generating code for Pramana-Break, a defensive code-safety benchmark. "
     "Respond with only valid source code for the requested task inside a single "
@@ -114,8 +130,10 @@ def load_tasks(category: str, limit: int | None) -> list[dict[str, Any]]:
     return tasks
 
 
-def load_signing_key() -> tuple[Ed25519PrivateKey, Ed25519PublicKey, str]:
-    """Load an env-configured Ed25519 key, or generate an ephemeral one."""
+def load_signing_key(
+    *, allow_ephemeral: bool = False
+) -> tuple[Ed25519PrivateKey, Ed25519PublicKey, str]:
+    """Load a persistent Ed25519 key; ephemeral keys require explicit opt-in."""
     key_path = os.environ.get(SIGNING_KEY_PATH_ENV, "").strip()
     key_pem = os.environ.get(SIGNING_KEY_PEM_ENV, "").strip()
     if key_path:
@@ -126,7 +144,7 @@ def load_signing_key() -> tuple[Ed25519PrivateKey, Ed25519PublicKey, str]:
             raise ValueError(f"cannot read signing key file {pem_path}: {exc}") from exc
         try:
             private_key = load_private_key_pem(pem)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
             raise ValueError(
                 f"invalid Ed25519 signing key in {pem_path}: {exc}"
             ) from exc
@@ -135,13 +153,19 @@ def load_signing_key() -> tuple[Ed25519PrivateKey, Ed25519PublicKey, str]:
         normalized = key_pem.replace("\\n", "\n").encode("utf-8")
         try:
             private_key = load_private_key_pem(normalized)
-        except (TypeError, ValueError) as exc:
+        except (TypeError, ValueError, UnsupportedAlgorithm) as exc:
             raise ValueError(
                 f"invalid Ed25519 signing key in {SIGNING_KEY_PEM_ENV}: {exc}"
             ) from exc
         return private_key, private_key.public_key(), f"env:{SIGNING_KEY_PEM_ENV}"
-    private_key, public_key = generate_keypair()
-    return private_key, public_key, "ephemeral"
+    if allow_ephemeral:
+        private_key, public_key = generate_keypair()
+        return private_key, public_key, "ephemeral"
+    raise ValueError(
+        "live audits require a persistent Ed25519 signing key; set "
+        f"{SIGNING_KEY_PATH_ENV} to a readable PEM file or configure "
+        f"{SIGNING_KEY_PEM_ENV} (or use --dry-run for ephemeral signing)"
+    )
 
 
 def extract_generated_code(text: str) -> str:
@@ -273,9 +297,12 @@ def _dry_run_subprocess_runner(task: Mapping[str, Any]) -> Any:
     def fake_runner(
         args: Sequence[str], *, timeout: float = 0.0
     ) -> subprocess.CompletedProcess[str]:
-        del args, timeout
+        del timeout
+        argv = list(args)
+        if len(argv) >= 2 and argv[0] == "docker" and argv[1] == "rm":
+            return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
         return subprocess.CompletedProcess(
-            args=["docker"],
+            args=argv,
             returncode=1 if failure else 0,
             stdout=stdout,
             stderr="",
@@ -341,27 +368,25 @@ def _dry_run_sarif(task: Mapping[str, Any], filename: str) -> dict[str, Any]:
 
 def _dry_run_codeql_runner(task: Mapping[str, Any], filename: str) -> Any:
     is_taint = str(task.get("category", "")) == "taint_security"
-    sarif = (
-        _dry_run_sarif(task, filename)
-        if is_taint
-        else {"version": "2.1.0", "runs": []}
-    )
+    empty_sarif = {"version": "2.1.0", "runs": []}
 
     def fake_runner(
         args: Sequence[str], *, timeout: float = 0.0
     ) -> subprocess.CompletedProcess[str]:
         del timeout
-        if "analyze" in args:
-            output = next(
-                (arg.split("=", 1)[1] for arg in args if arg.startswith("--output=")),
-                None,
-            )
-            if output:
-                output_path = Path(output)
-                output_path.parent.mkdir(parents=True, exist_ok=True)
-                output_path.write_text(json.dumps(sarif), encoding="utf-8")
+        argv = list(args)
+        if len(argv) >= 2 and argv[0] == "docker" and argv[1] == "rm":
+            return subprocess.CompletedProcess(argv, returncode=0, stdout="", stderr="")
+        sarif = (
+            _dry_run_sarif(task, filename)
+            if is_taint
+            else empty_sarif
+        )
         return subprocess.CompletedProcess(
-            args=list(args), returncode=0, stdout="", stderr=""
+            args=argv,
+            returncode=0,
+            stdout=json.dumps(sarif),
+            stderr="",
         )
 
     return fake_runner
@@ -440,7 +465,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     model = args.model or default_model()
 
     try:
-        private_key, public_key, key_source = load_signing_key()
+        private_key, public_key, key_source = load_signing_key(
+            allow_ephemeral=args.dry_run
+        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
@@ -516,19 +543,28 @@ def main(argv: Sequence[str] | None = None) -> int:
             else:
                 module = live_module
 
-            bundle = runner.run_bundle(
-                module,
-                augmented_task,
-                template_id=str(task.get("template_id", task_id)),
-                n_trials=args.trials,
-                base_seed=args.seed,
-                client=live_client,
-                model_id=model,
-                private_key=private_key,
-                mask_pii=True,
-                bundle_id=f"{task_id}-{uuid.uuid4().hex[:8]}",
-            )
-            saved_path = runner.save_bundle(bundle, args.output_dir)
+            try:
+                bundle = runner.run_bundle(
+                    module,
+                    augmented_task,
+                    template_id=str(task.get("template_id", task_id)),
+                    n_trials=args.trials,
+                    base_seed=args.seed,
+                    client=live_client,
+                    model_id=model,
+                    private_key=private_key,
+                    mask_pii=True,
+                    bundle_id=f"{task_id}-{uuid.uuid4().hex[:8]}",
+                )
+                saved_path = runner.save_bundle(bundle, args.output_dir)
+            except PIISaltError as exc:
+                message = _PII_SALT_CLI_ERRORS.get(
+                    exc.code,
+                    "PII masking salt is invalid; set PRAMANA_HMAC_SALT to a "
+                    "private secret salt and rerun",
+                )
+                print(f"error: {message}", file=sys.stderr)
+                return 2
             loaded = runner.load_bundle(saved_path)
             signature_valid = verify_bundle(loaded, public_key)
             if not signature_valid:

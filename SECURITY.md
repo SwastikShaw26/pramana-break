@@ -16,18 +16,25 @@ Out of scope and never accepted:
 
 ## Isolated execution
 
-All candidate code and agent actions MUST execute inside the provided container
-(`docker/sandbox.Dockerfile`) with:
+All candidate code and agent actions MUST execute inside the provided containers:
+
+- Tier-1 Hypothesis PBT: `docker/sandbox.Dockerfile` (`pramana-sandbox:latest`);
+- Tier-2 CodeQL analysis: `docker/codeql-sandbox.Dockerfile`
+  (`pramana-codeql-sandbox:latest`).
+
+Both containers run with:
 
 - a non-root `sandbox` user;
 - networking disabled (`--network none`);
-- a read-only root filesystem with a tiny `--tmpfs /tmp`;
-- CPU, memory, and PID limits (`--cpus 1 --memory 512m --pids-limit 128`);
-- a hard timeout enforced by the caller;
-- no host mounts, no Docker socket, and no secrets in the environment.
+- a read-only root filesystem with a bounded `--tmpfs /tmp`;
+- CPU, memory, and PID limits (`--cpus 1 --pids-limit 128`, with `--memory 256m`
+  for PBT and `--memory 2g` for CodeQL so the evaluator has at least 384 MiB heap);
+- a hard timeout enforced by the caller, followed by explicit `docker rm --force` cleanup;
+- only the temporary candidate workspace mounted read-only at `/work`, no Docker
+  socket, and no secrets in the environment.
 
-The Dockerfile is a starter baseline. Treat any change to it as security-sensitive and
-request review from all three team owners.
+The Dockerfiles are a starter baseline. Treat any change to them as security-sensitive
+and request review from all three team owners. CodeQL must never run on the host.
 
 ## PII masking (DPDP Act 2023 / CERT-In)
 

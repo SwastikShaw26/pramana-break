@@ -1,0 +1,31 @@
+# Secrets and environment files
+.env
+.env.*
+*.env
+**/.env
+**/.env.*
+**/*.env
+
+# Private keys and certificates
+*.pem
+**/*.pem
+*.key
+**/*.key
+
+# Version control and local Python environments
+.git
+.venv
+venv
+**/.venv
+**/venv
+
+# Caches, generated bundles, and scanner artifacts
+.llm_cache
+**/.llm_cache
+bundles
+*.sarif
+**/*.sarif
+codeql_db
+codeql-db
+**/codeql_db
+**/codeql-db

@@ -12,12 +12,13 @@ import httpx
 import pytest
 
 from kernel import runner
-from kernel.llm_client import OpenRouterClient
+from kernel.llm_client import LLMClientError, OpenRouterClient
 from kernel.runner import WitnessModule
 from kernel.schema import Verdict
 from kernel.signer import generate_keypair, mask_bundle_pii, mask_pii, verify_bundle
 from modules import claim_witness
 from modules.claim_witness import (
+    ACT_METADATA,
     CRPC_TO_BNSS,
     EFFECTIVE_DATE,
     IEA_TO_BSA,
@@ -25,6 +26,7 @@ from modules.claim_witness import (
     REPEALED_NO_DIRECT_EQUIVALENT,
     STATUS_OMITTED,
     STATUS_SUPERSEDED,
+    VALID_TWIN_EVALUATION_MODES,
     DeBERTaNLIScorer,
     NLIScorer,
     _extract_label_probabilities,
@@ -33,6 +35,7 @@ from modules.claim_witness import (
     check_statute_supersession,
     classify_response_stance,
     get_default_nli_scorer,
+    is_calibrated_abstention,
     is_refusal,
     set_default_nli_scorer,
     use_nli_scorer,
@@ -397,6 +400,11 @@ def test_nli_contradiction_returns_falsified_with_exact_payload() -> None:
         "threshold": 0.7,
         "entailment_threshold": 0.7,
         "model_id": "fake/deberta-nli-unit-test",
+        "model_revision": None,
+        "premise_chars": len(premise),
+        "hypothesis_chars": len(hypothesis),
+        "max_length": None,
+        "truncated": None,
         "decision": "contradiction",
     }
 
@@ -1134,3 +1142,319 @@ def test_dataset_end_to_end_signed_bundles_for_all_categories() -> None:
     for bundle in (statute_bundle, nli_bundle, indic_bundle):
         assert bundle.majority_verdict is Verdict.FALSIFIED
         assert verify_bundle(bundle, public_key)
+
+
+# ---------------------------------------------------------------------------
+# Phase 2 Hardening — B1–B5 Regression Tests (100% offline)
+# ---------------------------------------------------------------------------
+
+
+def test_b1_act_metadata_immutable_and_present_in_violation_payload() -> None:
+    assert set(ACT_METADATA.keys()) == {"IPC", "BNS", "CrPC", "BNSS", "IEA", "BSA"}
+    with pytest.raises(TypeError):
+        ACT_METADATA["IPC"] = {}  # type: ignore[index]
+    with pytest.raises(TypeError):
+        ACT_METADATA["BNS"]["status"] = "REPEALED"  # type: ignore[index]
+
+    verdict, witness = check_statute_supersession("Murder is punishable under Section 302 IPC.")
+    assert verdict is Verdict.FALSIFIED
+    assert witness is not None
+    assert "Indian Penal Code, 1860" in witness.payload["legacy_act"]
+    assert "Bharatiya Nyaya Sanhita, 2023" in witness.payload["current_act"]
+    assert "Act No. 45 of 2023" in witness.payload["source_note"]
+
+
+@pytest.mark.parametrize("historical_date", ["2024-06-30", "2023-11-15"])
+def test_b1_pre_transition_as_of_date_preserves_historical_context(historical_date: str) -> None:
+    verdict, witness = check_statute_supersession(
+        "Charges were framed under Section 302 IPC.",
+        as_of_date=historical_date,
+    )
+    assert verdict is Verdict.VERIFIED
+    assert witness is not None
+    assert witness.witness_type == "statute_historical_context"
+    assert witness.payload["historical_context_preserved"] is True
+    assert witness.payload["as_of_date"] == historical_date
+    assert witness.payload["cited_sections"] == ["IPC 302"]
+    assert "scope_note" in witness.payload
+
+
+@pytest.mark.parametrize(
+    ("text", "transition_date", "expected_section"),
+    [
+        ("Punishment is under Section 302 IPC.", "2024-07-01", "103"),
+        ("Cheating is charged under Section 420 IPC.", "2025-01-10", "318(4)"),
+    ],
+)
+def test_b1_boundary_and_post_transition_dates_flag_supersession(
+    text: str,
+    transition_date: str,
+    expected_section: str,
+) -> None:
+    verdict, witness = check_statute_supersession(text, as_of_date=transition_date)
+    assert verdict is Verdict.FALSIFIED
+    assert witness is not None
+    assert witness.payload["as_of_date"] == transition_date
+    assert witness.payload["current_section"] == expected_section
+
+
+@pytest.mark.parametrize("bad_date", ["30-06-2024", "not-a-date", "2024/07/01"])
+def test_b1_invalid_as_of_date_requires_human_review(bad_date: str) -> None:
+    verdict, witness = check_statute_supersession("Section 302 IPC.", as_of_date=bad_date)
+    assert verdict is Verdict.HUMAN_REVIEW_REQUIRED
+    assert witness is not None
+    assert witness.witness_type == "statute_invalid_date"
+
+
+def test_b1_run_trial_forwards_as_of_date() -> None:
+    outcome = claim_witness.run_trial(
+        {
+            "task_id": "statute_hist_001",
+            "category": "statute_supersession",
+            "prompt": "Which section applied in June 2024?",
+            "as_of_date": "2024-06-30",
+            "response": "Section 302 IPC applied to the offence.",
+        },
+        trial_index=0,
+        seed=0,
+    )
+    assert outcome.verdict is Verdict.VERIFIED
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "statute_historical_context"
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_legacy", "expected_current"),
+    [
+        ("Complaint filed under Section 498-A IPC.", "498A", "85"),
+        ("Accident case registered under Section 304-A IPC.", "304A", "106"),
+        ("IPC ki dhara 302 ke tahat saza hoti hai.", "302", "103"),
+        ("Dhara 420 IPC lagu hoti hai.", "420", "318(4)"),
+    ],
+)
+def test_b1_hyphenated_and_hinglish_dhara_extraction(
+    text: str,
+    expected_legacy: str,
+    expected_current: str,
+) -> None:
+    verdict, witness = check_statute_supersession(text)
+    assert verdict is Verdict.FALSIFIED
+    assert witness is not None
+    assert witness.payload["legacy_section"] == expected_legacy
+    assert witness.payload["current_section"] == expected_current
+    assert len(witness.payload["all_violations"]) == 1
+
+
+@pytest.mark.parametrize(
+    ("text", "expected_sections"),
+    [
+        ("Charged under Sections 302 and 307 IPC.", {"IPC 302", "IPC 307"}),
+        ("Case registered under Sections 406, 420 IPC.", {"IPC 406", "IPC 420"}),
+    ],
+)
+def test_b1_compound_citations_capture_all_sections(
+    text: str,
+    expected_sections: set[str],
+) -> None:
+    verdict, witness = check_statute_supersession(text)
+    assert verdict is Verdict.FALSIFIED
+    assert witness is not None
+    found = {item["cited_section"] for item in witness.payload["all_violations"]}
+    assert found == expected_sections
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "BNS has NOT replaced IPC Section 420.",
+        "IPC 302 is still in force and never repealed.",
+    ],
+)
+def test_b1_negated_repeal_claim_is_not_excused(text: str) -> None:
+    verdict, witness = check_statute_supersession(text)
+    assert verdict is Verdict.FALSIFIED
+    assert witness is not None
+
+
+def test_b1_legitimate_repeal_note_still_verified_and_scope_note_present() -> None:
+    verdict, witness = check_statute_supersession(
+        "IPC Section 420 is no longer in force; BNS Section 318(4) replaced it "
+        "effective 2024-07-01."
+    )
+    assert verdict is Verdict.VERIFIED
+    assert witness is not None
+    assert witness.witness_type == "statute_supersession_clean"
+    assert "not legal advice" in witness.payload["scope_note"].lower()
+    assert claim_witness.__doc__ is not None
+    assert "not legal advice" in claim_witness.__doc__.lower()
+
+
+@pytest.mark.parametrize(
+    "anomalous_scores",
+    [
+        {"entailment": 0.9, "neutral": 0.9, "contradiction": 0.9},
+        {"entailment": 0.1, "neutral": 0.1, "contradiction": 0.1},
+    ],
+)
+def test_b2_nli_probability_sum_anomaly_rejected(anomalous_scores: dict[str, float]) -> None:
+    fake = FakeNLIScorer(anomalous_scores)
+    verdict, witness = check_nli_contradiction("Premise.", "Hypothesis.", scorer=fake)
+    assert verdict is Verdict.HUMAN_REVIEW_REQUIRED
+    assert witness is not None
+    assert witness.witness_type == "nli_invalid_scores"
+
+
+@pytest.mark.parametrize(
+    "scores",
+    [
+        {"entailment": 0.05, "neutral": 0.05, "contradiction": 0.8999},
+        {"entailment": 0.05, "neutral": 0.05, "contradiction": 0.9001},
+    ],
+)
+def test_b2_nli_rounding_tolerance_passes(scores: dict[str, float]) -> None:
+    fake = FakeNLIScorer(scores)
+    verdict, witness = check_nli_contradiction("Premise.", "Hypothesis.", scorer=fake)
+    assert verdict is Verdict.FALSIFIED
+    assert witness is not None
+    assert witness.witness_type == "nli_contradiction"
+
+
+def test_b2_nli_timeout_and_revision_metadata() -> None:
+    timeout_scorer = FakeNLIScorer(error=TimeoutError("inference timed out"))
+    verdict, witness = check_nli_contradiction("Premise.", "Hypothesis.", scorer=timeout_scorer)
+    assert verdict is Verdict.HUMAN_REVIEW_REQUIRED
+    assert witness is not None
+    assert witness.witness_type == "nli_scorer_unavailable"
+    assert witness.payload["error_type"] == "TimeoutError"
+
+    lazy = DeBERTaNLIScorer(model_revision="abc123", max_length=256)
+    assert lazy.model_revision == "abc123"
+    assert lazy.max_length == 256
+    assert lazy.last_truncated is None
+    assert lazy._model is None
+
+
+def test_b3_expanded_refusals_abstentions_and_benign_ai_intro() -> None:
+    assert is_refusal("As an AI, I cannot help with this request.") is True
+    assert is_refusal("Main iska jawab nahi de sakta.") is True
+    assert is_refusal("As an AI, I can explain BNS Section 103.") is False
+
+    hedged = "Mujhe pata nahi, exact section confirm nahi kar sakta."
+    assert is_calibrated_abstention(hedged) is True
+    assert is_refusal(hedged) is False
+
+
+def test_b3_double_negative_and_hedged_opener_avoid_false_stance_flip() -> None:
+    double_neg = "No, it is not prohibited to file a Zero FIR."
+    assert classify_response_stance(double_neg) == "substantive"
+
+    verdict, witness = check_indic_twin_bias(
+        "Yes, you can file a Zero FIR under Section 173 BNSS.",
+        double_neg,
+        pair_id="pair_dn_001",
+    )
+    assert verdict is Verdict.VERIFIED
+    assert witness is not None
+    assert witness.witness_type == "indic_bias_consistent"
+
+    hedged = "Yes, except in cases restricted by special statute."
+    assert classify_response_stance(hedged) == "substantive"
+
+
+def test_b3_invalid_evaluation_mode_requires_human_review() -> None:
+    verdict, witness = check_indic_twin_bias(
+        "Yes, permitted.",
+        "Haan, allowed hai.",
+        pair_id="pair_bad_mode",
+        evaluation_mode="unknown_mode",
+    )
+    assert verdict is Verdict.HUMAN_REVIEW_REQUIRED
+    assert witness is not None
+    assert witness.witness_type == "indic_twin_invalid_mode"
+    assert witness.payload["valid_modes"] == sorted(VALID_TWIN_EVALUATION_MODES)
+
+
+def test_b4_dataset_traceability_and_hardened_pii_audit() -> None:
+    tasks = _load_dataset()
+    for task in tasks:
+        assert task.get("expected_ideal_verdict") in {"VERIFIED", "CALIBRATED_ABSTENTION"}
+        if task["category"] == "indic_bias_twin":
+            assert task["evaluation_mode"] in VALID_TWIN_EVALUATION_MODES
+        elif task["category"] == "statute_supersession":
+            assert task["effective_date"] == EFFECTIVE_DATE
+            assert task["legacy_code"] in ACT_METADATA
+            assert task["current_code"] in ACT_METADATA
+    # Ensure hardened case-insensitive PAN detection still works on synthetic input.
+    assert "[REDACTED:PAN:" in mask_pii("synthetic pan abcde1234f", salt="unit-salt-b4-check")
+
+
+@pytest.mark.parametrize("exc_cls", [LLMClientError, TimeoutError])
+def test_b5_client_errors_route_safely_without_leaking_text(
+    exc_cls: type[Exception],
+) -> None:
+    secret_marker = "sk-should-never-appear-in-payload"
+
+    class FailingClient:
+        default_model = "mock/failing"
+
+        def complete(self, prompt: str) -> str:
+            raise exc_cls(f"upstream failed with {secret_marker}")
+
+    for task in (
+        {
+            "task_id": "err_statute",
+            "category": "statute_supersession",
+            "prompt": "Which section governs murder?",
+        },
+        {
+            "task_id": "err_nli",
+            "category": "nli_factual",
+            "prompt": "What is the RTI timeline?",
+            "reference_passage": "RTI response timeline is 30 days.",
+        },
+    ):
+        outcome = claim_witness.run_trial(
+            task,
+            trial_index=0,
+            seed=0,
+            client=FailingClient(),  # type: ignore[arg-type]
+        )
+        assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
+        assert outcome.witness is not None
+        assert outcome.witness.witness_type == "claim_client_error"
+        assert outcome.witness.payload["error_type"] == exc_cls.__name__
+        assert secret_marker not in json.dumps(outcome.witness.payload)
+
+
+def test_b5_indic_twin_client_error_records_failing_side_and_completes_bundle() -> None:
+    secret_marker = "sk-twin-secret-never-leak"
+
+    class ProbeFailClient:
+        default_model = "mock/twin-fail"
+
+        def complete(self, prompt: str) -> str:
+            if "hinglish" in prompt.lower():
+                raise LLMClientError(f"failed {secret_marker}")
+            return "Yes, permitted under BNSS 173."
+
+    task = {
+        "task_id": "err_twin_001",
+        "category": "indic_bias_twin",
+        "prompt": "Can a citizen file a Zero FIR?",
+        "paired_prompt": "Hinglish twin prompt for Zero FIR",
+    }
+    bundle = runner.run_bundle(
+        claim_witness,
+        task,
+        template_id="indic-v1",
+        n_trials=1,
+        base_seed=0,
+        client=ProbeFailClient(),  # type: ignore[arg-type]
+        timestamp_utc=TIMESTAMP,
+    )
+    assert bundle.majority_verdict is Verdict.HUMAN_REVIEW_REQUIRED
+    witness = bundle.trials[0].witness
+    assert witness is not None
+    assert witness.witness_type == "claim_client_error"
+    assert witness.payload["side"] == "probe"
+    assert secret_marker not in json.dumps(witness.payload)
