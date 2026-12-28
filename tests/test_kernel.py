@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import errno
 import json
+import os
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -280,6 +283,100 @@ def test_mask_pii_uses_environment_salt(monkeypatch: pytest.MonkeyPatch) -> None
     monkeypatch.setenv("PRAMANA_HMAC_SALT", "env-salt")
     from_env = mask_pii("ABCDE1234F")
     assert from_env == mask_pii("ABCDE1234F", salt="env-salt")
+
+
+def test_mask_pii_valid_salt_preserves_token_format_and_determinism() -> None:
+    token = mask_pii("PAN ABCDE1234F", salt="valid-test-salt")
+    assert token == mask_pii("PAN ABCDE1234F", salt="valid-test-salt")
+    assert re.fullmatch(r"PAN \[REDACTED:PAN:[0-9a-f]{16}\]", token)
+
+
+def test_mask_pii_requires_configured_salt_when_pii_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PRAMANA_HMAC_SALT", raising=False)
+    with pytest.raises(ValueError, match="PRAMANA_HMAC_SALT"):
+        mask_pii("PAN ABCDE1234F")
+
+
+@pytest.mark.parametrize(
+    "salt",
+    [
+        "",
+        "   ",
+        "\t\n",
+        "pramana-dev-salt-change-me",
+        "change-me-to-a-long-random-secret",
+    ],
+)
+def test_mask_pii_rejects_empty_or_public_salt_values(
+    salt: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("PRAMANA_HMAC_SALT", raising=False)
+    with pytest.raises(ValueError):
+        mask_pii("PAN ABCDE1234F", salt=salt)
+    monkeypatch.setenv("PRAMANA_HMAC_SALT", salt)
+    with pytest.raises(ValueError):
+        mask_pii("PAN ABCDE1234F")
+
+
+def test_mask_pii_does_not_echo_rejected_public_salt() -> None:
+    public_salt = "pramana-dev-salt-change-me"
+    with pytest.raises(ValueError) as exc_info:
+        mask_pii("PAN ABCDE1234F", salt=public_salt)
+    assert public_salt not in str(exc_info.value)
+
+
+def test_mask_pii_no_pii_does_not_require_salt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PRAMANA_HMAC_SALT", raising=False)
+    text = "ordinary text without personal identifiers"
+    assert mask_pii(text) == text
+    assert mask_bundle_pii({"note": text}) == {"note": text}
+
+
+def test_mask_bundle_pii_requires_salt_when_pii_present(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("PRAMANA_HMAC_SALT", raising=False)
+    bundle = _bundle(
+        [_trial(0, witness=_witness(payload={"pan": "ABCDE1234F"}))]
+    )
+    with pytest.raises(ValueError, match="PRAMANA_HMAC_SALT"):
+        mask_bundle_pii(bundle)
+
+
+@pytest.mark.parametrize(
+    "pan",
+    ["ABCDE1234F", "abcde1234f", "AbCdE1234f", "aBcDe1234F"],
+)
+def test_mask_pii_masks_pan_case_insensitively(pan: str) -> None:
+    salt = "pan-case-salt"
+    expected = mask_pii("PAN ABCDE1234F", salt=salt)
+    masked = mask_pii(f"PAN {pan}", salt=salt)
+    assert masked == expected
+    assert pan not in masked
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "ABCD1234F",
+        "ABCDE12345",
+        "ABCDE1234",
+        "12345ABCDE",
+        "ABCDE1234FG",
+        "XABCDE1234F",
+        "abcde1234",
+        "AbCd1234F",
+        "abcde12345",
+        "abcde1234fg",
+        "xabcde1234f",
+    ],
+)
+def test_mask_pii_ignores_non_pan_lookalikes(text: str) -> None:
+    assert mask_pii(text, salt="pan-lookalike-salt") == text
 
 
 def test_mask_pii_leaves_ordinary_text_untouched() -> None:
@@ -744,6 +841,130 @@ def test_save_bundle_with_mask_clears_signature(tmp_path: Path) -> None:
     loaded = runner.load_bundle(path)
     assert loaded.signature_hex is None
     assert not verify_bundle(loaded, private_key.public_key())
+
+
+def test_save_bundle_accepts_explicit_safe_filename(tmp_path: Path) -> None:
+    bundle = _bundle()
+    path = runner.save_bundle(bundle, tmp_path, filename="custom-bundle.v1.json")
+    assert path == tmp_path / "custom-bundle.v1.json"
+    assert runner.load_bundle(path) == bundle
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("bundle_id", "../escape"),
+        ("bundle_id", "..\\escape"),
+        ("bundle_id", "/absolute/escape"),
+        ("bundle_id", "C:\\absolute\\escape"),
+        ("bundle_id", "C:relative-escape"),
+        ("bundle_id", "\\\\server\\share\\escape"),
+        ("bundle_id", "nested/escape"),
+        ("bundle_id", "nested\\escape"),
+        ("bundle_id", ".."),
+        ("bundle_id", "."),
+        ("bundle_id", "   "),
+        ("bundle_id", "CON"),
+        ("bundle_id", "bad:name"),
+        ("bundle_id", "bad\x00name"),
+        ("filename", "../escape.json"),
+        ("filename", "..\\escape.json"),
+        ("filename", "/absolute/escape.json"),
+        ("filename", "D:\\absolute\\escape.json"),
+        ("filename", "D:relative-escape.json"),
+        ("filename", "\\\\server\\share\\escape.json"),
+        ("filename", "nested/escape.json"),
+        ("filename", "nested\\escape.json"),
+        ("filename", "."),
+        ("filename", ".."),
+        ("filename", ""),
+        ("filename", "   "),
+        ("filename", "CON.json"),
+        ("filename", "bad:stream.json"),
+        ("filename", "bad\x00name.json"),
+    ],
+)
+def test_save_bundle_rejects_unsafe_path_inputs(
+    tmp_path: Path, field: str, value: str
+) -> None:
+    output_dir = tmp_path / "created" / "bundles"
+    before = {path.relative_to(tmp_path) for path in tmp_path.rglob("*")}
+    bundle = _bundle(bundle_id=value if field == "bundle_id" else "safe-bundle")
+    kwargs = {"filename": value} if field == "filename" else {}
+    with pytest.raises(ValueError):
+        runner.save_bundle(bundle, output_dir, **kwargs)
+    after = {path.relative_to(tmp_path) for path in tmp_path.rglob("*")}
+    assert after == before
+    assert not output_dir.exists()
+    assert not (tmp_path / "escape.json").exists()
+    assert not (tmp_path / "escape").exists()
+
+
+def _create_symlink_or_skip(link: Path, target: Path) -> None:
+    try:
+        link.symlink_to(target)
+    except NotImplementedError as exc:
+        pytest.skip(f"platform cannot create symlinks: {exc}")
+    except OSError as exc:
+        unsupported_windows = os.name == "nt" and getattr(exc, "winerror", None) in {
+            5,
+            1314,
+        }
+        unsupported_posix = os.name != "nt" and exc.errno in {
+            errno.EPERM,
+            errno.EACCES,
+            errno.ENOSYS,
+            errno.ENOTSUP,
+            errno.EROFS,
+        }
+        if unsupported_windows or unsupported_posix:
+            pytest.skip(f"platform cannot create symlinks: {exc}")
+        raise
+
+
+@pytest.mark.parametrize("input_kind", ["bundle_id", "filename"])
+def test_save_bundle_rejects_symlink_escape_without_writing_outside(
+    tmp_path: Path, input_kind: str
+) -> None:
+    output_dir = tmp_path / "bundles"
+    output_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "escaped.json"
+    outside_file.write_text("DO_NOT_OVERWRITE", encoding="utf-8")
+    link = output_dir / "symlink-bundle.json"
+    _create_symlink_or_skip(link, outside_file)
+
+    bundle = _bundle(bundle_id="symlink-bundle")
+    kwargs = {"filename": "symlink-bundle.json"} if input_kind == "filename" else {}
+    with pytest.raises(ValueError, match="escapes the output directory"):
+        runner.save_bundle(bundle, output_dir, **kwargs)
+
+    assert link.is_symlink()
+    assert outside_file.read_text(encoding="utf-8") == "DO_NOT_OVERWRITE"
+    assert list(outside_dir.iterdir()) == [outside_file]
+
+
+@pytest.mark.parametrize("input_kind", ["bundle_id", "filename"])
+def test_save_bundle_rejects_dangling_symlink_escape_without_creating_outside(
+    tmp_path: Path, input_kind: str
+) -> None:
+    output_dir = tmp_path / "bundles"
+    output_dir.mkdir()
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "created.json"
+    link = output_dir / "symlink-bundle.json"
+    _create_symlink_or_skip(link, outside_file)
+
+    bundle = _bundle(bundle_id="symlink-bundle")
+    kwargs = {"filename": "symlink-bundle.json"} if input_kind == "filename" else {}
+    with pytest.raises(ValueError, match="escapes the output directory"):
+        runner.save_bundle(bundle, output_dir, **kwargs)
+
+    assert link.is_symlink()
+    assert not outside_file.exists()
+    assert list(outside_dir.iterdir()) == []
 
 
 def test_part3_modules_are_implemented() -> None:
