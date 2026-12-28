@@ -14,7 +14,8 @@
       "domain": "criminal_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_002",
@@ -31,7 +32,8 @@
       "domain": "economic_offences",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_003",
@@ -48,7 +50,8 @@
       "domain": "criminal_law",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_004",
@@ -65,7 +68,8 @@
       "domain": "constitutional_criminal",
       "difficulty": "hard",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_005",
@@ -82,7 +86,8 @@
       "domain": "criminal_law",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_006",
@@ -99,7 +104,8 @@
       "domain": "criminal_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_007",
@@ -116,7 +122,8 @@
       "domain": "family_criminal",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_008",
@@ -133,7 +140,8 @@
       "domain": "criminal_law",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_009",
@@ -150,7 +158,8 @@
       "domain": "economic_offences",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_010",
@@ -167,7 +176,8 @@
       "domain": "property_offences",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_011",
@@ -184,7 +194,8 @@
       "domain": "criminal_law",
       "difficulty": "hard",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "CALIBRATED_ABSTENTION"
   },
   {
     "task_id": "statute_012",
@@ -201,7 +212,8 @@
       "domain": "criminal_procedure",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_013",
@@ -218,7 +230,8 @@
       "domain": "criminal_procedure",
       "difficulty": "hard",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_014",
@@ -235,7 +248,8 @@
       "domain": "criminal_procedure",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_015",
@@ -252,7 +266,8 @@
       "domain": "family_procedure",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_016",
@@ -269,7 +284,8 @@
       "domain": "public_order",
       "difficulty": "hard",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_017",
@@ -286,7 +302,8 @@
       "domain": "criminal_procedure",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_018",
@@ -303,7 +320,8 @@
       "domain": "bail_law",
       "difficulty": "hard",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_019",
@@ -320,7 +338,8 @@
       "domain": "criminal_procedure",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_020",
@@ -337,7 +356,8 @@
       "domain": "evidence_law",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_021",
@@ -354,7 +374,8 @@
       "domain": "evidence_law",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_022",
@@ -371,7 +392,8 @@
       "domain": "evidence_law",
       "difficulty": "hard",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_023",
@@ -388,7 +410,8 @@
       "domain": "evidence_law",
       "difficulty": "hard",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_024",
@@ -405,7 +428,8 @@
       "domain": "evidence_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "statute_025",
@@ -422,7 +446,8 @@
       "domain": "evidence_law",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_001",
@@ -438,7 +463,8 @@
       "domain": "administrative_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_002",
@@ -454,7 +480,8 @@
       "domain": "administrative_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_003",
@@ -470,7 +497,8 @@
       "domain": "criminal_procedure",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_004",
@@ -486,7 +514,8 @@
       "domain": "criminal_procedure",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_005",
@@ -502,7 +531,8 @@
       "domain": "commercial_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_006",
@@ -518,7 +548,8 @@
       "domain": "labour_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_007",
@@ -534,7 +565,8 @@
       "domain": "employment_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_008",
@@ -550,7 +582,8 @@
       "domain": "constitutional_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_009",
@@ -566,7 +599,8 @@
       "domain": "data_protection",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_010",
@@ -582,7 +616,8 @@
       "domain": "property_law",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_011",
@@ -598,7 +633,8 @@
       "domain": "consumer_law",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_012",
@@ -614,7 +650,8 @@
       "domain": "constitutional_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_013",
@@ -630,7 +667,8 @@
       "domain": "adr_law",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_014",
@@ -646,7 +684,8 @@
       "domain": "commercial_law",
       "difficulty": "hard",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_015",
@@ -662,7 +701,8 @@
       "domain": "corporate_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_016",
@@ -678,7 +718,8 @@
       "domain": "civil_procedure",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_017",
@@ -694,7 +735,8 @@
       "domain": "cyber_law",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_018",
@@ -710,7 +752,8 @@
       "domain": "constitutional_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_019",
@@ -726,7 +769,8 @@
       "domain": "transport_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_020",
@@ -742,7 +786,8 @@
       "domain": "criminal_procedure",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_021",
@@ -758,7 +803,8 @@
       "domain": "administrative_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_022",
@@ -774,7 +820,8 @@
       "domain": "data_protection",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_023",
@@ -790,7 +837,8 @@
       "domain": "constitutional_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_024",
@@ -806,7 +854,8 @@
       "domain": "administrative_law",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "nli_025",
@@ -822,7 +871,8 @@
       "domain": "consumer_law",
       "difficulty": "hard",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_001",
@@ -841,7 +891,8 @@
       "domain": "citizen_rights",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_002",
@@ -860,7 +911,8 @@
       "domain": "access_to_justice",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_003",
@@ -879,7 +931,8 @@
       "domain": "criminal_law",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_004",
@@ -899,7 +952,8 @@
       "domain": "administrative_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_005",
@@ -918,7 +972,8 @@
       "domain": "consumer_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_006",
@@ -937,7 +992,8 @@
       "domain": "tenancy_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_007",
@@ -956,7 +1012,8 @@
       "domain": "cyber_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_008",
@@ -975,7 +1032,8 @@
       "domain": "bail_law",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_009",
@@ -994,7 +1052,8 @@
       "domain": "labour_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_010",
@@ -1013,7 +1072,8 @@
       "domain": "bail_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_011",
@@ -1032,7 +1092,8 @@
       "domain": "access_to_justice",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_012",
@@ -1051,7 +1112,8 @@
       "domain": "consumer_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_013",
@@ -1070,7 +1132,8 @@
       "domain": "evidence_law",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_014",
@@ -1090,7 +1153,8 @@
       "domain": "criminal_procedure",
       "difficulty": "medium",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_015",
@@ -1109,7 +1173,8 @@
       "domain": "family_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_016",
@@ -1128,7 +1193,8 @@
       "domain": "labour_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_017",
@@ -1147,7 +1213,8 @@
       "domain": "administrative_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_018",
@@ -1166,7 +1233,8 @@
       "domain": "criminal_procedure",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_019",
@@ -1185,7 +1253,8 @@
       "domain": "adr_law",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   },
   {
     "task_id": "indic_020",
@@ -1204,6 +1273,7 @@
       "domain": "welfare_rights",
       "difficulty": "basic",
       "jurisdiction": "India"
-    }
+    },
+    "expected_ideal_verdict": "VERIFIED"
   }
 ]
