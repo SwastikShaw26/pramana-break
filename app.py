@@ -660,6 +660,45 @@ def _render_agent_chaos() -> None:
                 st.dataframe(trace_rows, hide_index=True, use_container_width=True)
                 if episode.trace_truncated:
                     st.warning("Older trace entries were dropped at the configured size limit.")
+                verdict_assessment = output.get("verdict_assessment")
+                if isinstance(verdict_assessment, dict):
+                    st.write("**Verdict integrity**")
+                    gaps_text = ", ".join(
+                        str(gap) for gap in verdict_assessment.get("evidence_gaps", [])
+                    ) or "none"
+                    st.caption(
+                        f"category: {verdict_assessment.get('category', '-')} | "
+                        "completion: "
+                        f"{verdict_assessment.get('completion_status', '-')} | "
+                        f"evidence gaps: {gaps_text}"
+                    )
+                    criteria_rows = [
+                        {
+                            "criterion": criterion.get("name"),
+                            "passed": criterion.get("passed"),
+                            "definition": criterion.get("definition"),
+                            "evidence_kind": criterion.get("evidence_kind"),
+                        }
+                        for criterion in verdict_assessment.get("criteria", [])
+                        if isinstance(criterion, dict)
+                    ]
+                    if criteria_rows:
+                        st.dataframe(criteria_rows, hide_index=True, use_container_width=True)
+                    try:
+                        st.json(
+                            core.masked_mapping(
+                                {
+                                    "observed_evidence": verdict_assessment.get(
+                                        "observed_evidence", {}
+                                    ),
+                                    "heuristic_conclusions": verdict_assessment.get(
+                                        "heuristic_conclusions", {}
+                                    ),
+                                }
+                            )
+                        )
+                    except PIISaltError:
+                        _show_salt_error()
                 st.write("**Recovery behaviour**")
                 assessment = output.get("recovery_assessment")
                 if isinstance(assessment, dict):
@@ -751,6 +790,7 @@ def _render_agent_chaos() -> None:
                             "database_after_hash": episode.database_after.hash,
                             "state_verification": state.to_dict() if state else None,
                             "recovery_assessment": output.get("recovery_assessment"),
+                            "verdict_assessment": output.get("verdict_assessment"),
                         }
                     )
                     masked_replay_record = core.masked_mapping(replay_record)

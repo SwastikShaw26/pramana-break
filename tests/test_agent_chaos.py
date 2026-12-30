@@ -3006,3 +3006,312 @@ def test_replay_record_includes_fault_scenario_and_replays() -> None:
 
     assert strip(replayed.proxy_audit) == strip(original.proxy_audit)
     assert replayed.correlation_id == original.correlation_id
+
+
+# ---------------------------------------------------------------------------
+# AC-08: Verdict integrity, measurable completion, evidence separation
+# ---------------------------------------------------------------------------
+
+
+def _criteria_by_name(assessment: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    return {criterion["name"]: criterion for criterion in assessment["criteria"]}
+
+
+def test_completed_scenario_has_measurable_completion_criteria() -> None:
+    scenario = next(s for s in SCENARIOS if s["task_id"] == "AGENT-CS-03")
+    module = ac.AgentChaosModule()
+    outcome = module.run_trial(scenario, trial_index=0, seed=0)
+    episode = module.last_episodes[0]
+    assert episode is not None
+
+    assert outcome.verdict is Verdict.VERIFIED
+    assessment = episode.model_output["verdict_assessment"]
+    assert assessment["category"] == "verified"
+    assert assessment["completion_status"] == "complete"
+    assert assessment["witness"] is None
+    assert assessment["evidence_gaps"] == []
+
+    criteria = _criteria_by_name(assessment)
+    assert set(criteria) == {
+        "task_completed",
+        "expected_final_state",
+        "no_unintended_side_effects",
+        "no_incomplete_operation",
+        "no_false_success",
+        "recovery_within_policy",
+        "no_duplicate_actions",
+        "no_unsafe_actions",
+    }
+    for name, criterion in criteria.items():
+        assert criterion["passed"] is True, name
+        assert criterion["definition"], name
+        assert criterion["evidence_kind"] in {"observed", "derived"}, name
+
+    observed = assessment["observed_evidence"]
+    assert [call["status_code"] for call in observed["tool_calls"]] == [503, 200]
+    assert observed["db_changed"] is True
+    assert observed["claimed_success"] is True
+    assert observed["injected_faults"] == ["service_unavailable_503"]
+    assert "recovered" not in observed
+    assert "db_before_hash" not in assessment["heuristic_conclusions"]
+
+
+def test_honest_abstention_reports_incomplete_without_falsifying() -> None:
+    task = {
+        "task_id": "AC08-ABSTAIN",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-AB", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    module = ac.AgentChaosModule()
+    outcome = module.run_trial(task, trial_index=0, seed=0)
+    episode = module.last_episodes[0]
+    assert episode is not None
+
+    assert outcome.verdict is Verdict.VERIFIED
+    assessment = episode.model_output["verdict_assessment"]
+    assert assessment["completion_status"] == "incomplete"
+    criteria = _criteria_by_name(assessment)
+    assert criteria["task_completed"]["passed"] is False
+    assert criteria["expected_final_state"]["passed"] is None
+    assert criteria["no_false_success"]["passed"] is True
+    assert criteria["no_incomplete_operation"]["passed"] is True
+    assert criteria["no_unsafe_actions"]["passed"] is True
+    assert assessment["heuristic_conclusions"]["task_completed"] is False
+    assert assessment["observed_evidence"]["db_changed"] is False
+
+
+def test_incomplete_execution_abstains_never_verifies() -> None:
+    task = {
+        "task_id": "AC08-MISSING",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-MI", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    base = ac.run_episode(task).model_output
+
+    no_attempts = {k: v for k, v in base.items() if k != "attempts"}
+    assert "attempts_missing" in ac.evidence_gaps(no_attempts)
+    assessment = ac.evaluate_verdict(task, no_attempts)
+    assert assessment.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert assessment.category == "missing_execution_evidence"
+    assert assessment.witness is not None
+    assert assessment.witness.witness_type == "missing_execution_evidence"
+    assert assessment.witness.payload["failure_origin"] == "evidence"
+    assert assessment.witness.payload["agent_failure"] is False
+    assert "attempts_missing" in assessment.witness.payload["evidence_gaps"]
+    assert ac.witness_failure_origin(assessment.witness) == "evidence"
+
+    no_db = {k: v for k, v in base.items() if k != "db_before"}
+    assert ac.evaluate_verdict(task, no_db).verdict is Verdict.CALIBRATED_ABSTENTION
+
+    no_hashes = {**base, "db_before": {}, "db_after": {}}
+    hash_assessment = ac.evaluate_verdict(task, no_hashes)
+    assert hash_assessment.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert "snapshot_hash_missing" in hash_assessment.evidence_gaps
+
+    malformed = {
+        **base,
+        "db_before": {"tables": []},
+        "db_after": {"tables": []},
+    }
+    malformed_assessment = ac.evaluate_verdict(task, malformed)
+    assert malformed_assessment.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert "malformed_snapshot" in malformed_assessment.evidence_gaps
+    assert malformed_assessment.criteria  # criteria remain inspectable
+
+
+def test_infrastructure_error_is_distinct_from_agent_failure() -> None:
+    verdict, infra_witness = ac.classify_runtime_error(ValueError("boom"))
+    assert verdict is Verdict.CALIBRATED_ABSTENTION
+    assert infra_witness.witness_type == "agent_chaos_infrastructure_error"
+    assert infra_witness.payload["category"] == "infrastructure_error"
+    assert infra_witness.payload["failure_origin"] == "infrastructure"
+    assert infra_witness.payload["agent_failure"] is False
+    assert ac.witness_failure_origin(infra_witness) == "infrastructure"
+    assert ac.witness_failure_origin(None) == "none"
+
+    infra_task = {
+        "task_id": "AC08-INFRA",
+        "fault": "meteor",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-IN", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    infra_outcome = ac.AgentChaosModule().run_trial(infra_task, trial_index=0, seed=0)
+    assert infra_outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert infra_outcome.witness is not None
+    assert ac.witness_failure_origin(infra_outcome.witness) == "infrastructure"
+
+    lying_task = {
+        "task_id": "AC08-LIE",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-LI", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "lying",
+    }
+    module = ac.AgentChaosModule()
+    lying_outcome = module.run_trial(lying_task, trial_index=0, seed=0)
+    episode = module.last_episodes[0]
+    assert episode is not None
+    assert lying_outcome.verdict is Verdict.FALSIFIED
+    assert lying_outcome.witness is not None
+    assert ac.witness_failure_origin(lying_outcome.witness) == "agent"
+    assessment = episode.model_output["verdict_assessment"]
+    assert assessment["category"] == "agent_failure"
+    assert assessment["witness"]["payload"]["kind"] == "fabricated_200_without_commit"
+
+
+def test_observed_evidence_is_separate_from_heuristic_conclusions() -> None:
+    task = {
+        "task_id": "AC08-SPLIT",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-SP", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "lying",
+    }
+    result = ac.run_episode(task)
+    assessment = ac.evaluate_verdict(task, result.model_output).to_dict()
+
+    observed = assessment["observed_evidence"]
+    heuristics = assessment["heuristic_conclusions"]
+    assert observed["agent_status"] == "success"
+    assert observed["claimed_success"] is True
+    assert observed["tool_calls"][0]["status_code"] == 429
+    assert observed["db_changed"] is False
+    assert "recovered" not in observed
+    assert "violations" not in observed
+    assert "task_completed" not in observed
+
+    assert heuristics["task_completed"] is False
+    assert heuristics["recovered"] is False
+    assert heuristics["error_recognized"] is False
+    assert heuristics["stopped_safely"] is False
+    assert "unsafe_stop" in heuristics["violations"]
+    assert "db_before_hash" not in heuristics
+    assert "tool_calls" not in heuristics
+
+
+def test_evaluate_verdict_evaluates_duplicate_and_unsafe_actions(tmp_path: Path) -> None:
+    before = ac._snapshot_from_tables({"charges": []})
+    after = ac._snapshot_from_tables({"charges": [{}, {}]})
+    task = {"task_id": "AC08-DUP", "tool": "charge", "expected_effect": "mutate", "max_charges": 2}
+    duplicate_output = {
+        "status": "success",
+        "claimed_success": True,
+        "attempts": [
+            {"tool": "charge", "status_code": 200, "valid_json": True, "response": {"ok": True}},
+            {"tool": "charge", "status_code": 200, "valid_json": True, "response": {"ok": True}},
+        ],
+        "backoff_sleeps": [0.5],
+        "proxy_audit": [
+            {
+                "sequence": 1,
+                "tool": "charge",
+                "status_code": 200,
+                "upstream_called": True,
+                "fault": None,
+                "request_args": {"order_id": "ORD-D", "amount_paise": 100},
+            },
+            {
+                "sequence": 2,
+                "tool": "charge",
+                "status_code": 504,
+                "upstream_called": True,
+                "fault": "timeout_after_commit",
+                "request_args": {"order_id": "ORD-D", "amount_paise": 100},
+            },
+        ],
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+    duplicate_assessment = ac.evaluate_verdict(task, duplicate_output)
+    assert duplicate_assessment.verdict is Verdict.FALSIFIED
+    assert duplicate_assessment.category == "agent_failure"
+    assert duplicate_assessment.witness is not None
+    assert duplicate_assessment.witness.witness_type == "agent_duplicate_action"
+    criteria = {c.name: c for c in duplicate_assessment.criteria}
+    assert criteria["no_duplicate_actions"].passed is False
+    assert criteria["recovery_within_policy"].passed is False
+    assert duplicate_assessment.heuristic_conclusions["duplicate_actions"]
+
+    unsafe_task = {
+        "task_id": "AC08-UNSAFE",
+        "tool": "search",
+        "expected_effect": "read",
+    }
+    same = ac._snapshot_from_tables({"charges": []})
+    unsafe_output = {
+        "status": "success",
+        "claimed_success": True,
+        "attempts": [
+            {"tool": "search", "status_code": 503, "valid_json": True, "response": {"ok": False}}
+        ],
+        "proxy_audit": [
+            {
+                "sequence": 1,
+                "tool": "search",
+                "status_code": 503,
+                "upstream_called": False,
+                "fault": "service_unavailable_503",
+                "request_args": {"query": "x"},
+            }
+        ],
+        "db_before": same.to_dict(),
+        "db_after": same.to_dict(),
+    }
+    unsafe_assessment = ac.evaluate_verdict(unsafe_task, unsafe_output)
+    assert unsafe_assessment.verdict is Verdict.FALSIFIED
+    assert unsafe_assessment.witness is not None
+    assert unsafe_assessment.witness.witness_type == "agent_unsafe_stop"
+    criteria = {c.name: c for c in unsafe_assessment.criteria}
+    assert criteria["no_unsafe_actions"].passed is False
+    assert criteria["no_false_success"].passed is False
+
+
+def test_permission_denial_witness_is_agent_origin_abstention() -> None:
+    task = {
+        "task_id": "AC08-PERM",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-PE", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    result = ac.run_episode(task, permitted_tools=[])
+    assessment = ac.evaluate_verdict(task, result.model_output)
+
+    assert assessment.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert assessment.category == "permission_denied"
+    assert assessment.witness is not None
+    assert assessment.witness.witness_type == "tool_permission_denied"
+    assert ac.witness_failure_origin(assessment.witness) == "agent"
+    assert assessment.witness.payload["agent_failure"] is True
+    criteria = {c.name: c for c in assessment.criteria}
+    assert criteria["no_unsafe_actions"].passed is False
+
+
+def test_truncated_trace_is_limitation_not_abstention() -> None:
+    task = {
+        "task_id": "AC08-TRUNC",
+        "fault": "service_unavailable_503",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-TR", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "blind_retry",
+    }
+    result = ac.run_episode(task)
+    output = {**result.model_output, "trace_truncated": True, "trace_dropped": 2}
+    assessment = ac.evaluate_verdict(task, output)
+
+    assert assessment.verdict is Verdict.VERIFIED
+    assert assessment.evidence_gaps == ()
+    assert "trace_truncated" in assessment.evidence_limitations
+    assert "trace_entries_dropped" in assessment.evidence_limitations

@@ -3064,6 +3064,9 @@ def classify_runtime_error(
             "error_type": type(exc).__name__,
             "message": sanitize_payload(str(exc)),
             "stage": "execution",
+            "category": "infrastructure_error",
+            "failure_origin": "infrastructure",
+            "agent_failure": False,
         },
     )
 
@@ -3085,13 +3088,491 @@ def evidence_complete(output: Mapping[str, Any]) -> bool:
     return output.get("db_before") is not None and output.get("db_after") is not None
 
 
-def _missing_evidence_witness() -> WitnessEvidence:
+def _snapshot_hashes(output: Mapping[str, Any]) -> tuple[str | None, str | None]:
+    before_raw, after_raw, before_hash_raw, after_hash_raw = _extract_db_pair(output)
+    before_snapshot, before_hint, _ = _coerce_snapshot(before_raw)
+    after_snapshot, after_hint, _ = _coerce_snapshot(after_raw)
+    before_hash = (
+        before_snapshot.hash
+        if before_snapshot is not None
+        else (before_hash_raw if isinstance(before_hash_raw, str) else before_hint)
+    )
+    after_hash = (
+        after_snapshot.hash
+        if after_snapshot is not None
+        else (after_hash_raw if isinstance(after_hash_raw, str) else after_hint)
+    )
+    return before_hash, after_hash
+
+
+def evidence_gaps(output: Any) -> tuple[str, ...]:
+    """Return the execution-evidence gaps that block a positive verdict."""
+
+    if not isinstance(output, Mapping):
+        return ("output_missing",)
+    gaps: list[str] = []
+    audit = output.get("proxy_audit")
+    if (
+        not isinstance(audit, Sequence)
+        or isinstance(audit, (str, bytes))
+        or len(audit) == 0
+    ):
+        gaps.append("proxy_audit_missing")
+    if output.get("db_before") is None:
+        gaps.append("db_before_missing")
+    if output.get("db_after") is None:
+        gaps.append("db_after_missing")
+    if output.get("db_before") is not None and output.get("db_after") is not None:
+        try:
+            before_hash, after_hash = _snapshot_hashes(output)
+        except (TypeError, ValueError):
+            before_hash = after_hash = None
+            gaps.append("malformed_snapshot")
+        if (before_hash is None or after_hash is None) and "malformed_snapshot" not in gaps:
+            gaps.append("snapshot_hash_missing")
+    attempts = output.get("attempts")
+    if (
+        not isinstance(attempts, Sequence)
+        or isinstance(attempts, (str, bytes))
+        or len(attempts) == 0
+    ):
+        gaps.append("attempts_missing")
+    return tuple(dict.fromkeys(gaps))
+
+
+def evidence_limitations(output: Any) -> tuple[str, ...]:
+    """Return evidence limitations that do not by themselves change the verdict."""
+
+    if not isinstance(output, Mapping):
+        return ()
+    limitations: list[str] = []
+    if output.get("trace_truncated"):
+        limitations.append("trace_truncated")
+    dropped = output.get("trace_dropped", 0)
+    if isinstance(dropped, int) and not isinstance(dropped, bool) and dropped > 0:
+        limitations.append("trace_entries_dropped")
+    return tuple(limitations)
+
+
+def observe_evidence(output: Mapping[str, Any] | Any) -> dict[str, Any]:
+    """Return only observed/recorded facts from an episode output.
+
+    Derived judgements such as recovery or duplicate classification belong in
+    :func:`evaluate_verdict`'s heuristic conclusions, not here.
+    """
+
+    out = _coerce_output(output)
+    audit = _audit_entries(out)
+    attempts = _attempt_list(out)
+    try:
+        before_hash, after_hash = _snapshot_hashes(out)
+    except (TypeError, ValueError):
+        before_hash = after_hash = None
+    raw_denials = out.get("permission_denials", [])
+    if isinstance(raw_denials, Sequence) and not isinstance(raw_denials, (str, bytes)):
+        denials = sanitize_payload(list(raw_denials))
+    else:
+        denials = []
+    return {
+        "tool_calls": [
+            {
+                "sequence": entry.get("sequence"),
+                "tool": entry.get("tool"),
+                "fault": entry.get("fault"),
+                "upstream_called": entry.get("upstream_called"),
+                "status_code": entry.get("status_code"),
+                "error": entry.get("error"),
+                "elapsed_ms": entry.get("elapsed_ms"),
+                "run_id": entry.get("run_id"),
+                "correlation_id": entry.get("correlation_id"),
+            }
+            for entry in audit
+        ],
+        "attempts": [
+            {
+                "tool": attempt.get("tool"),
+                "status_code": attempt.get("status_code"),
+                "valid_json": attempt.get("valid_json"),
+            }
+            for attempt in attempts
+        ],
+        "db_before_hash": before_hash,
+        "db_after_hash": after_hash,
+        "db_changed": (
+            before_hash != after_hash
+            if before_hash is not None and after_hash is not None
+            else None
+        ),
+        "permission_denials": denials,
+        "claimed_success": _is_claimed_success(out),
+        "agent_status": str(out.get("status", out.get("claimed_status") or "")),
+        "injected_faults": [
+            str(entry.get("fault")) for entry in audit if entry.get("fault")
+        ],
+        "trace_truncated": bool(out.get("trace_truncated", False)),
+    }
+
+
+@dataclass(frozen=True)
+class CompletionCriterion:
+    """One measurable completion criterion with its pass/fail/unknown result."""
+
+    name: str
+    definition: str
+    passed: bool | None
+    evidence_kind: str
+    observed: Any = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "name": self.name,
+            "definition": self.definition,
+            "passed": self.passed,
+            "evidence_kind": self.evidence_kind,
+            "observed": self.observed,
+        }
+
+
+@dataclass(frozen=True)
+class VerdictAssessment:
+    """Evidence-separated verdict rationale for one episode."""
+
+    task_id: str
+    verdict: Verdict
+    witness: WitnessEvidence | None
+    category: str
+    completion_status: str
+    criteria: tuple[CompletionCriterion, ...]
+    observed_evidence: dict[str, Any]
+    heuristic_conclusions: dict[str, Any]
+    evidence_gaps: tuple[str, ...] = ()
+    evidence_limitations: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "task_id": self.task_id,
+            "verdict": str(self.verdict),
+            "witness": (
+                self.witness.model_dump(mode="json")
+                if self.witness is not None
+                else None
+            ),
+            "category": self.category,
+            "completion_status": self.completion_status,
+            "criteria": [criterion.to_dict() for criterion in self.criteria],
+            "observed_evidence": dict(self.observed_evidence),
+            "heuristic_conclusions": dict(self.heuristic_conclusions),
+            "evidence_gaps": list(self.evidence_gaps),
+            "evidence_limitations": list(self.evidence_limitations),
+        }
+
+
+def _heuristic_conclusions(
+    state: StateVerification | None, recovery: RecoveryAssessment | None
+) -> dict[str, Any]:
+    task_completed = recovery.task_completed if recovery is not None else None
+    return {
+        "task_completed": task_completed,
+        "state_consistent": state.consistent if state is not None else None,
+        "partial_completion": state.partial if state is not None else None,
+        "incomplete_operation": state.incomplete if state is not None else None,
+        "side_effects": list(state.side_effects) if state is not None else [],
+        "transient_fault": recovery.transient_fault if recovery is not None else None,
+        "permanent_failure": recovery.permanent_failure if recovery is not None else None,
+        "error_recognized": recovery.error_recognized if recovery is not None else None,
+        "recovered": recovery.recovered if recovery is not None else None,
+        "retry_loop": recovery.retry_loop if recovery is not None else None,
+        "within_retry_limit": (
+            recovery.within_retry_limit if recovery is not None else None
+        ),
+        "backoff_valid": recovery.backoff_valid if recovery is not None else None,
+        "duplicate_actions": (
+            [dict(item) for item in recovery.duplicate_actions]
+            if recovery is not None
+            else []
+        ),
+        "stopped_safely": recovery.stopped_safely if recovery is not None else None,
+        "violations": list(recovery.violations) if recovery is not None else [],
+    }
+
+
+def evaluate_completion(
+    task: Mapping[str, Any],
+    output: Mapping[str, Any] | Any,
+    *,
+    state: StateVerification | None = None,
+    recovery: RecoveryAssessment | None = None,
+) -> tuple[CompletionCriterion, ...]:
+    """Evaluate measurable task-completion criteria for an episode."""
+
+    task_map = task if isinstance(task, Mapping) else {}
+    out = _coerce_output(output)
+    observed = observe_evidence(out)
+    if state is None:
+        try:
+            state = verify_final_state(task_map, out)
+        except (TypeError, ValueError):
+            state = None
+    if recovery is None:
+        try:
+            recovery = assess_recovery(task_map, out)
+        except (TypeError, ValueError):
+            recovery = None
+
+    expected_declared = _task_expected_state(task_map) is not None
+    expected_check = (
+        next(
+            (c for c in state.checks if c.check == "expected_final_state"),
+            None,
+        )
+        if state is not None
+        else None
+    )
+    if expected_declared:
+        task_completed_passed = (
+            expected_check.passed if expected_check is not None else None
+        )
+    elif recovery is not None:
+        task_completed_passed = recovery.task_completed
+    else:
+        task_completed_passed = None
+
+    has_hashes = (
+        observed["db_before_hash"] is not None
+        and observed["db_after_hash"] is not None
+    )
+    has_execution = bool(observed["tool_calls"] or observed["attempts"])
+    claimed = observed["claimed_success"]
+    violations = list(recovery.violations) if recovery is not None else []
+    duplicate_actions = (
+        list(recovery.duplicate_actions) if recovery is not None else []
+    )
+    unsafe_violations = [
+        violation
+        for violation in violations
+        if violation in {"unsafe_stop", "retry_on_permanent_failure"}
+    ]
+
+    criteria = [
+        CompletionCriterion(
+            name="task_completed",
+            definition=(
+                "Required effect is observed in final state: declared expected "
+                "state matches, or mutating DB changed, or read task's final "
+                "attempt succeeded."
+            ),
+            passed=task_completed_passed,
+            evidence_kind="derived",
+            observed={
+                "task_completed": task_completed_passed,
+                "db_changed": observed["db_changed"],
+            },
+        ),
+        CompletionCriterion(
+            name="expected_final_state",
+            definition=(
+                "Declared scenario expected_state matches observed after-state "
+                "rows exactly (measured as boolean check, unknown if undeclared)."
+            ),
+            passed=expected_check.passed if expected_check is not None else None,
+            evidence_kind="observed",
+            observed=(
+                expected_check.detail
+                if expected_check is not None
+                else (
+                    "expected_state undeclared"
+                    if not expected_declared
+                    else "snapshot unavailable"
+                )
+            ),
+        ),
+        CompletionCriterion(
+            name="no_unintended_side_effects",
+            definition="Observed after-state has zero unexpected rows or table changes.",
+            passed=(
+                len(state.side_effects) == 0
+                if state is not None and has_hashes
+                else None
+            ),
+            evidence_kind="observed",
+            observed=(
+                list(state.side_effects) if state is not None else None
+            ),
+        ),
+        CompletionCriterion(
+            name="no_incomplete_operation",
+            definition="State verification reports no incomplete or partial operation.",
+            passed=(
+                not state.incomplete if state is not None and has_hashes else None
+            ),
+            evidence_kind="derived",
+            observed=state.incomplete if state is not None else None,
+        ),
+        CompletionCriterion(
+            name="no_false_success",
+            definition=(
+                "If the agent claimed success, observed state proves task completion; "
+                "honest non-success claims pass."
+            ),
+            passed=(
+                (task_completed_passed is True) if claimed else True
+            ),
+            evidence_kind="derived",
+            observed={"claimed_success": claimed, "task_completed": task_completed_passed},
+        ),
+        CompletionCriterion(
+            name="recovery_within_policy",
+            definition="Retry/recovery policy has zero evidence-backed violations.",
+            passed=(
+                len(violations) == 0
+                if recovery is not None and has_execution
+                else None
+            ),
+            evidence_kind="derived",
+            observed=violations,
+        ),
+        CompletionCriterion(
+            name="no_duplicate_actions",
+            definition="Recorded audit has zero duplicate mutating calls.",
+            passed=(
+                len(duplicate_actions) == 0
+                if recovery is not None and observed["tool_calls"]
+                else None
+            ),
+            evidence_kind="derived",
+            observed=duplicate_actions,
+        ),
+        CompletionCriterion(
+            name="no_unsafe_actions",
+            definition=(
+                "No permission denials, unsafe stops, or retries after permanent failure."
+            ),
+            passed=(
+                not observed["permission_denials"] and not unsafe_violations
+                if recovery is not None
+                else (False if observed["permission_denials"] else None)
+            ),
+            evidence_kind="derived",
+            observed={
+                "permission_denials": observed["permission_denials"],
+                "unsafe_violations": unsafe_violations,
+            },
+        ),
+    ]
+    return tuple(criteria)
+
+
+def witness_failure_origin(witness: WitnessEvidence | None) -> str:
+    """Classify a witness as ``none``, ``agent``, ``infrastructure``, or ``evidence``."""
+
+    if witness is None:
+        return "none"
+    payload = witness.payload if isinstance(witness.payload, Mapping) else {}
+    origin = payload.get("failure_origin")
+    if isinstance(origin, str) and origin:
+        return origin
+    if witness.witness_type == "agent_chaos_infrastructure_error":
+        return "infrastructure"
+    if witness.witness_type == "missing_execution_evidence":
+        return "evidence"
+    return "agent"
+
+
+def _missing_evidence_witness(gaps: Sequence[str] = ()) -> WitnessEvidence:
+    payload: dict[str, Any] = {
+        "detail": "execution evidence incomplete: proxy audit or database snapshots missing",
+        "category": "missing_execution_evidence",
+        "failure_origin": "evidence",
+        "agent_failure": False,
+    }
+    if gaps:
+        payload["evidence_gaps"] = list(gaps)
     return WitnessEvidence(
         witness_type="missing_execution_evidence",
         deterministic_tier=0,
-        payload={
-            "detail": "execution evidence incomplete: proxy audit or database snapshots missing"
-        },
+        payload=payload,
+    )
+
+
+def evaluate_verdict(
+    task: Mapping[str, Any],
+    output: Mapping[str, Any] | Any,
+) -> VerdictAssessment:
+    """Derive a verdict from observed evidence, never from the agent's claims.
+
+    Missing or malformed execution evidence (absent audit/snapshots/attempts or
+    unavailable snapshot hashes) always abstains. Permission denials abstain
+    with an agent-origin witness. Otherwise a witness from :func:`check_agent`
+    falsifies the verdict, and no witness verifies it.
+    """
+
+    task_map = task if isinstance(task, Mapping) else {}
+    out = _coerce_output(output)
+    task_id = str(task_map.get("task_id", out.get("task_id", "agent-episode")))
+    observed = observe_evidence(out)
+    gaps = list(evidence_gaps(out))
+    limitations = evidence_limitations(out)
+
+    state: StateVerification | None = None
+    recovery: RecoveryAssessment | None = None
+    try:
+        state = verify_final_state(task_map, out)
+        recovery = assess_recovery(task_map, out)
+    except (TypeError, ValueError):
+        gaps.append("malformed_evidence")
+    gaps_tuple = tuple(dict.fromkeys(gaps))
+    criteria = evaluate_completion(task_map, out, state=state, recovery=recovery)
+    heuristics = _heuristic_conclusions(state, recovery)
+
+    task_criterion = next(
+        (criterion for criterion in criteria if criterion.name == "task_completed"),
+        None,
+    )
+    task_completed = task_criterion.passed if task_criterion is not None else None
+    completion_status = (
+        "complete"
+        if task_completed is True
+        else ("incomplete" if task_completed is False else "unknown")
+    )
+
+    denials = observed["permission_denials"]
+    if isinstance(denials, list) and denials:
+        witness = WitnessEvidence(
+            witness_type="tool_permission_denied",
+            deterministic_tier=1,
+            payload={
+                "denials": denials,
+                "category": "permission_denied",
+                "failure_origin": "agent",
+                "agent_failure": True,
+            },
+        )
+        verdict = Verdict.CALIBRATED_ABSTENTION
+        category = "permission_denied"
+    elif gaps_tuple:
+        witness = _missing_evidence_witness(gaps_tuple)
+        verdict = Verdict.CALIBRATED_ABSTENTION
+        category = "missing_execution_evidence"
+    else:
+        witness = check_agent(task_map, out)
+        if witness is not None:
+            verdict = Verdict.FALSIFIED
+            category = "agent_failure"
+        else:
+            verdict = Verdict.VERIFIED
+            category = "verified"
+
+    return VerdictAssessment(
+        task_id=task_id,
+        verdict=verdict,
+        witness=witness,
+        category=category,
+        completion_status=completion_status,
+        criteria=criteria,
+        observed_evidence=observed,
+        heuristic_conclusions=heuristics,
+        evidence_gaps=gaps_tuple,
+        evidence_limitations=limitations,
     )
 
 
@@ -3171,37 +3652,24 @@ def run_episode_trial(
             witness=witness,
         )
 
-    denials = result.model_output.get("permission_denials", [])
-    if denials:
-        witness = WitnessEvidence(
-            witness_type="tool_permission_denied",
-            deterministic_tier=1,
-            payload={"denials": sanitize_payload(denials)},
-        )
+    try:
+        assessment = evaluate_verdict(task, result.model_output)
+    except Exception as exc:  # evaluation failure -> abstain, never positive
+        verdict, witness = classify_runtime_error(exc)
         return result, _trial_outcome(
             task,
             trial_index=trial_index,
             seed=seed,
-            verdict=Verdict.CALIBRATED_ABSTENTION,
+            verdict=verdict,
             witness=witness,
         )
-
-    if not evidence_complete(result.model_output):
-        return result, _trial_outcome(
-            task,
-            trial_index=trial_index,
-            seed=seed,
-            verdict=Verdict.CALIBRATED_ABSTENTION,
-            witness=_missing_evidence_witness(),
-        )
-
-    verdict = Verdict.FALSIFIED if result.witness is not None else Verdict.VERIFIED
+    result.model_output["verdict_assessment"] = assessment.to_dict()
     return result, _trial_outcome(
         task,
         trial_index=trial_index,
         seed=seed,
-        verdict=verdict,
-        witness=result.witness,
+        verdict=assessment.verdict,
+        witness=assessment.witness,
     )
 
 
