@@ -61,6 +61,10 @@ DEFAULT_CHARGE_TABLE = "charges"
 DEFAULT_GENERATION_COST_USD = 0.01
 DEFAULT_VERIFICATION_COST_USD = 0.001
 
+#: Maximum number of audit entries kept in memory per proxy run. Older entries
+#: are dropped once this bound is reached and ``truncated`` is set.
+MAX_TRACE_ENTRIES = 10_000
+
 #: Maximum number of retry attempts for the blind_retry policy (bounded retries).
 MAX_RETRIES = 3
 #: Base delay in seconds for exponential backoff between retries.
@@ -415,6 +419,7 @@ class ProxyState:
         self.run_id = run_id
         self.seed = seed
         self.rng = random.Random(seed) if seed is not None else None
+        self.truncated = False
 
     def consume_fault(self, tool_name: str) -> FaultSpec | None:
         with self._lock:
@@ -438,6 +443,9 @@ class ProxyState:
         response: Any | None = None,
     ) -> None:
         with self._lock:
+            if len(self.audit) >= MAX_TRACE_ENTRIES:
+                self.audit.pop(0)
+                self.truncated = True
             entry: dict[str, Any] = {
                 "sequence": len(self.audit) + 1,
                 "tool": tool,
@@ -1646,6 +1654,43 @@ def run_episode(
     finally:
         if temp_ctx is not None:
             temp_ctx.cleanup()
+
+
+@dataclass(frozen=True)
+class ExecutionTrace:
+    """A sanitized, inspectable record of everything a proxy observed in a run."""
+
+    run_id: str
+    correlation_id: str | None
+    entries: tuple[dict[str, Any], ...]
+    truncated: bool
+
+
+def replay_episode(record: Mapping[str, Any]) -> EpisodeResult:
+    """Replay a deterministic episode from a previously saved record.
+
+    The record must carry the original ``task`` and may carry ``fault_scenario``
+    (a :class:`FaultScenario` or a plain mapping), ``seed`` and ``run_id``.
+    Replaying the same configuration reproduces the same proxy audit.
+    """
+
+    task = record["task"]
+    fault_scenario = record.get("fault_scenario")
+    if isinstance(fault_scenario, Mapping) and not isinstance(fault_scenario, FaultScenario):
+        faults = tuple(FaultSpec(**f) for f in fault_scenario.get("faults", []))
+        fault_scenario = FaultScenario(
+            name=str(fault_scenario.get("name", "replay")),
+            faults=faults,
+            seed=fault_scenario.get("seed"),
+            description=str(fault_scenario.get("description", "")),
+            expected_behavior=str(fault_scenario.get("expected_behavior", "")),
+        )
+    return run_episode(
+        task,
+        fault_scenario=fault_scenario,
+        seed=record.get("seed"),
+        run_id=record.get("run_id"),
+    )
 
 
 def _cost_from_task(task: Mapping[str, Any], key: str, default: float) -> float:

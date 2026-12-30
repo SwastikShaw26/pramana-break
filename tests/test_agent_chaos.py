@@ -1105,3 +1105,94 @@ def test_run_episode_includes_state_verification() -> None:
     assert result.state_verification is not None
     assert isinstance(result.state_verification, ac.StateVerification)
 
+
+# ---------------------------------------------------------------------------
+# Task 6: Execution traces — redaction, run IDs, timing, replay (AC-06)
+# ---------------------------------------------------------------------------
+
+
+def test_trace_redacts_credential_keys() -> None:
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True}
+
+    app = ac.create_proxy_app(
+        handlers={"charge": charge},
+        fault_plan=[ac.FaultSpec(fault="rate_limit_429", tool="charge", occurrence=1)],
+    )
+    client = TestClient(app)
+    client.post(
+        "/tools/charge",
+        json={"order_id": "ORD-1", "amount_paise": 100, "api_key": "sk-live-secret"},
+    )
+    entry = client.app.state.proxy.audit[0]
+
+    assert entry["request_args"]["api_key"] == "[REDACTED]"
+    assert entry["request_args"]["order_id"] == "ORD-1"
+    assert "sk-live-secret" not in str(entry)
+
+
+def test_trace_entries_carry_run_id_and_timing() -> None:
+    task = {
+        "task_id": "TRACE-1",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-T", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    result = ac.run_episode(task, run_id="run-1")
+
+    assert result.proxy_audit[0]["run_id"] == "run-1"
+    assert result.proxy_audit[0]["elapsed_ms"] is not None
+
+
+def test_trace_size_limit_drops_oldest_entries() -> None:
+    state = ac.ProxyState(handlers={}, fault_plan=[])
+    total = ac.MAX_TRACE_ENTRIES + 3
+    for i in range(total):
+        state.record(
+            tool="charge",
+            fault=None,
+            upstream_called=True,
+            status_code=200,
+            request_args={"i": i},
+        )
+
+    assert len(state.audit) == ac.MAX_TRACE_ENTRIES
+    assert state.truncated is True
+    assert state.audit[0]["request_args"] == {"i": 3}
+    assert state.audit[-1]["request_args"] == {"i": total - 1}
+
+
+def test_replay_episode_reproduces_identical_audit() -> None:
+    task = {
+        "task_id": "REPLAY-1",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-REPLAY", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    result_a = ac.run_episode(task, fault_scenario=_FAULT_SCENARIO, seed=7, run_id="replay-1")
+    record = {
+        "task": task,
+        "seed": 7,
+        "run_id": "replay-1",
+        "fault_scenario": {
+            "name": _FAULT_SCENARIO.name,
+            "faults": [
+                {"fault": f.fault, "tool": f.tool, "occurrence": f.occurrence, "delay_s": f.delay_s}
+                for f in _FAULT_SCENARIO.faults
+            ],
+            "seed": _FAULT_SCENARIO.seed,
+        },
+    }
+    result_b = ac.replay_episode(record)
+
+    def strip(audits):
+        return [
+            {k: v for k, v in entry.items() if k != "elapsed_ms"} for entry in audits
+        ]
+
+    assert strip(result_b.proxy_audit) == strip(result_a.proxy_audit)
+
