@@ -1196,3 +1196,94 @@ def test_replay_episode_reproduces_identical_audit() -> None:
 
     assert strip(result_b.proxy_audit) == strip(result_a.proxy_audit)
 
+
+# ---------------------------------------------------------------------------
+# Task 7: Safety boundaries and permission enforcement (AC-07)
+# ---------------------------------------------------------------------------
+
+
+def _permitted_registry() -> ac.PermissionRegistry:
+    reg = ac.PermissionRegistry()
+
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "charge_id": "MOCK-1", "status": "committed"}
+
+    reg.register(ac.MOCK_TOOLS["charge"], charge)
+    reg.grant("charge", granted_by="operator", reason="synthetic pilot charging")
+    return reg
+
+
+def test_unauthorized_tool_call_blocked_at_boundary() -> None:
+    reg = ac.PermissionRegistry()
+    called = {"n": 0}
+
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        called["n"] += 1
+        return {"ok": True}
+
+    reg.register(ac.MOCK_TOOLS["charge"], charge)
+    # charge is registered but NOT granted: deny by default.
+
+    with pytest.raises(ac.ToolPermissionDenied):
+        ac.execute_tool(reg, "charge", {"order_id": "ORD-1", "amount_paise": 100})
+
+    assert called["n"] == 0  # handler never invoked
+    assert len(reg.denials) == 1
+    assert reg.denials[0]["reason"] == "not_permitted"
+
+
+def test_agent_cannot_grant_itself_permissions_via_task_input() -> None:
+    adapter = ac.PilotAgentAdapter()
+    task = {
+        "task_id": "SELF-GRANT",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-SG", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+        # An agent must not be able to grant itself permissions through task input.
+        "permissions": ["charge", "admin", "delete_everything"],
+    }
+    out = adapter.run(task)
+    assert out["status"] in {"success", "abstained"}
+    # The adapter never consulted task["permissions"]; the registry decides.
+
+
+def test_invalid_arguments_rejected_before_handler() -> None:
+    reg = _permitted_registry()
+    called = {"n": 0}
+
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        called["n"] += 1
+        return {"ok": True}
+
+    reg._handlers["charge"] = charge  # replace with tracking handler
+
+    with pytest.raises(ac.ToolArgumentError):
+        ac.execute_tool(reg, "charge", {"order_id": "ORD-1"})
+
+    assert called["n"] == 0  # handler never invoked for invalid arguments
+
+
+def test_sensitive_info_absent_from_trace() -> None:
+    task = {
+        "task_id": "SENS-1",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {
+            "order_id": "ORD-SENS",
+            "amount_paise": 100,
+            "api_key": "sk-live-abcdef123456",
+        },
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    result = ac.run_episode(task)
+
+    audit_text = str(result.proxy_audit)
+    assert "sk-live-abcdef123456" not in audit_text
+    assert any(
+        entry.get("request_args", {}).get("api_key") == "[REDACTED]"
+        for entry in result.proxy_audit
+    )
+

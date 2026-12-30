@@ -226,6 +226,26 @@ class ToolRegistry:
             }
         )
 
+    def record_denial(
+        self,
+        name: str,
+        payload: Mapping[str, Any],
+        *,
+        reason: str,
+        missing: Sequence[str] | None = None,
+        errors: Sequence[str] | None = None,
+        error: str | None = None,
+    ) -> None:
+        """Public wrapper that records a boundary denial."""
+        self._record_denial(
+            name,
+            payload,
+            reason=reason,
+            missing=missing,
+            errors=errors,
+            error=error,
+        )
+
 
 def validate_tool_arguments(spec: ToolSpec, payload: Mapping[str, Any]) -> list[str]:
     """Return names of required arguments missing from ``payload``."""
@@ -246,6 +266,64 @@ def validate_tool_response(spec: ToolSpec, response: Mapping[str, Any]) -> list[
         if not isinstance(response, Mapping) or response.get("ok") is not True:
             errors.append(f"{spec.name}: mutating tool did not report ok=true")
     return errors
+
+
+class ToolPermissionDenied(PermissionError):
+    """Raised when a tool call is not permitted by the permission registry."""
+
+
+@dataclass(frozen=True)
+class ToolPermission:
+    """Record of a single tool permission grant or revocation."""
+
+    tool: str
+    allowed: bool
+    granted_by: str
+    reason: str
+
+
+class PermissionRegistry(ToolRegistry):
+    """ToolRegistry layered with an explicit, deny-by-default permission model.
+
+    Tools are not usable unless explicitly granted. Agents cannot grant
+    themselves permissions: only ``grant``/``revoke`` on the registry change
+    what is allowed, never task input supplied by an agent.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._permissions: dict[str, bool] = {}
+
+    def is_allowed(self, name: str) -> bool:
+        return bool(self._permissions.get(name, False))
+
+    def grant(self, tool: str, granted_by: str = "operator", reason: str = "") -> ToolPermission:
+        self._permissions[tool] = True
+        return ToolPermission(tool=tool, allowed=True, granted_by=granted_by, reason=reason)
+
+    def revoke(self, tool: str, granted_by: str = "operator", reason: str = "") -> ToolPermission:
+        self._permissions[tool] = False
+        return ToolPermission(tool=tool, allowed=False, granted_by=granted_by, reason=reason)
+
+    def permission(self, tool: str) -> ToolPermission:
+        return ToolPermission(
+            tool=tool, allowed=self.is_allowed(tool), granted_by="", reason=""
+        )
+
+
+def execute_tool(
+    registry: PermissionRegistry, name: str, payload: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Execute a tool through the permission boundary.
+
+    Unknown tools and non-permitted tools are rejected before any handler runs;
+    the denial is recorded. Invalid arguments are rejected before the handler.
+    """
+
+    if not registry.is_allowed(name):
+        registry.record_denial(name, payload, reason="not_permitted")
+        raise ToolPermissionDenied(f"tool not permitted: {name}")
+    return registry.execute(name, payload)
 
 
 #: Built-in mock tools usable without external credentials (offline testing).
