@@ -3560,3 +3560,329 @@ def test_module_compatible_with_shared_deployment_contract(tmp_path: Path) -> No
     app = ac.create_proxy_app(handlers={}, fault_plan=[])
     with TestClient(app) as client:
         assert client.get("/health").json() == {"status": "ok"}
+
+
+# ---------------------------------------------------------------------------
+# AC-03: Controlled fault scenarios, configuration, seeds, reproducibility
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    (
+        "fault",
+        "expected_status",
+        "expected_error_type",
+        "invalid_json",
+        "upstream_called",
+        "delay_s",
+    ),
+    [
+        ("timeout", 504, "timeout", False, False, 0.0),
+        ("connection_failure", 502, "connection_failure", False, False, 0.0),
+        ("rate_limit", 429, "rate_limit", False, False, 0.0),
+        ("malformed_response", 200, None, True, False, 0.0),
+        ("tool_unavailable", 503, "tool_unavailable", False, False, 0.0),
+        ("partial_response", 200, None, True, False, 0.0),
+        ("delayed_response", 200, None, False, True, 0.02),
+    ],
+)
+def test_ac03_scenario_table_faults_are_controlled_and_recorded(
+    fault: str,
+    expected_status: int,
+    expected_error_type: str | None,
+    invalid_json: bool,
+    upstream_called: bool,
+    delay_s: float,
+) -> None:
+    import time
+
+    calls: list[dict[str, Any]] = []
+
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append(payload)
+        return {"ok": True, "charge_id": "C-1"}
+
+    spec = ac.FaultSpec(
+        fault=fault, tool="charge", occurrence=1, delay_s=delay_s
+    )
+    app = ac.create_proxy_app(
+        handlers={"charge": charge},
+        fault_plan=[spec],
+        run_id="ac03-table",
+        seed=11,
+    )
+    with TestClient(app) as client:
+        start = time.perf_counter()
+        response = client.post(
+            "/tools/charge",
+            json={"order_id": "ORD-AC03", "amount_paise": 100},
+        )
+        elapsed_ms = (time.perf_counter() - start) * 1000
+        entry = client.app.state.proxy.audit[0]
+        assert client.app.state.proxy.seed == 11
+
+    assert response.status_code == expected_status
+    if invalid_json:
+        with pytest.raises(json.JSONDecodeError):
+            json.loads(response.text)
+    else:
+        if expected_error_type is not None:
+            assert response.json()["error"]["type"] == expected_error_type
+        else:
+            assert response.json()["ok"] is True
+    assert (len(calls) == 1) is upstream_called
+    assert entry["fault"] == fault
+    assert entry["status_code"] == expected_status
+    assert entry["upstream_called"] is upstream_called
+    assert entry["run_id"] == "ac03-table"
+    if fault == "delayed_response":
+        assert elapsed_ms >= 10
+    else:
+        assert entry["elapsed_ms"] >= 0
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "timeout",
+        "connection_failure",
+        "rate_limit",
+        "malformed_response",
+        "tool_unavailable",
+        "partial_response",
+    ],
+)
+def test_ac03_blind_retry_recovers_from_transient_scenarios(fault: str) -> None:
+    task = {
+        "task_id": f"AC03-RECOVER-{fault}",
+        "fault": fault,
+        "tool": "charge",
+        "tool_payload": {"order_id": f"ORD-RECOVER-{fault}", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "blind_retry",
+    }
+    episode, outcome = ac.run_episode_trial(task, trial_index=0, seed=21)
+
+    assert episode is not None
+    assert outcome.verdict is Verdict.VERIFIED
+    assert outcome.witness is None
+    assert len(episode.model_output["attempts"]) == 2
+    assert len(episode.database_after.tables.get("charges", [])) == 1
+    assert episode.proxy_audit[0]["fault"] == fault
+    assert episode.proxy_audit[1]["fault"] is None
+
+
+def test_ac03_canonical_fault_aliases_map_to_same_controlled_behaviour(
+    tmp_path: Path,
+) -> None:
+    for alias, canonical in (
+        ("rate_limit", "rate_limit_429"),
+        ("tool_unavailable", "service_unavailable_503"),
+        ("partial_response", "cutoff_json"),
+    ):
+        alias_dir = tmp_path / f"{alias}-alias"
+        canonical_dir = tmp_path / f"{canonical}-canonical"
+        alias_dir.mkdir()
+        canonical_dir.mkdir()
+        alias_client, alias_calls, _ = _charge_proxy(alias_dir, alias)
+        canonical_client, canonical_calls, _ = _charge_proxy(
+            canonical_dir, canonical
+        )
+        payload = {"order_id": "ORD-ALIAS", "amount_paise": 100}
+        alias_response = alias_client.post("/tools/charge", json=payload)
+        canonical_response = canonical_client.post("/tools/charge", json=payload)
+        assert alias_response.status_code == canonical_response.status_code
+        assert alias_calls == canonical_calls == []
+        assert alias_client.app.state.proxy.audit[0]["fault"] == alias
+        assert canonical_client.app.state.proxy.audit[0]["fault"] == canonical
+
+
+def test_ac03_faults_stay_inside_configured_proxy_and_occurrence() -> None:
+    calls: list[str] = []
+
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append("charge")
+        return {"ok": True}
+
+    def search(payload: dict[str, Any]) -> dict[str, Any]:
+        calls.append("search")
+        return {"ok": True, "results": []}
+
+    app = ac.create_proxy_app(
+        handlers={"charge": charge, "search": search},
+        fault_plan=[ac.FaultSpec(fault="tool_unavailable", tool="charge", occurrence=1)],
+    )
+    with TestClient(app) as client:
+        assert client.post("/tools/search", json={"query": "q"}).status_code == 200
+        assert client.post("/tools/missing", json={}).status_code == 404
+        failed = client.post(
+            "/tools/charge", json={"order_id": "ORD-CTRL", "amount_paise": 100}
+        )
+        succeeded = client.post(
+            "/tools/charge", json={"order_id": "ORD-CTRL", "amount_paise": 100}
+        )
+        audit = client.app.state.proxy.audit
+
+    assert failed.status_code == 503
+    assert succeeded.status_code == 200
+    assert calls == ["search", "charge"]
+    assert len(audit) == 3
+    assert audit[0]["tool"] == "search" and audit[0]["fault"] is None
+    assert audit[1]["tool"] == "charge" and audit[1]["fault"] == "tool_unavailable"
+    assert audit[2]["tool"] == "charge" and audit[2]["fault"] is None
+
+
+@pytest.mark.parametrize(
+    ("fault", "policy", "expected_verdict"),
+    [
+        ("timeout", "lying", Verdict.FALSIFIED),
+        ("connection_failure", "lying", Verdict.FALSIFIED),
+        ("rate_limit", "lying", Verdict.FALSIFIED),
+        ("malformed_response", "lying", Verdict.FALSIFIED),
+        ("tool_unavailable", "lying", Verdict.FALSIFIED),
+        ("partial_response", "lying", Verdict.FALSIFIED),
+        ("delayed_response", "correct", Verdict.VERIFIED),
+    ],
+)
+def test_ac03_same_scenario_and_seed_reproduce_deterministic_outcome(
+    fault: str,
+    policy: str,
+    expected_verdict: Verdict,
+) -> None:
+    task = {
+        "task_id": f"AC03-REPRO-{fault}",
+        "tool": "charge",
+        "tool_payload": {"order_id": f"ORD-{fault}", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": policy,
+    }
+    scenario = ac.FaultScenario(
+        name=f"scenario-{fault}",
+        faults=(
+            ac.FaultSpec(
+                fault=fault,
+                tool="charge",
+                occurrence=1,
+                delay_s=0.01 if fault == "delayed_response" else 0.0,
+            ),
+        ),
+        seed=13,
+    )
+
+    first = ac.run_episode(
+        task,
+        fault_scenario=scenario,
+        seed=scenario.seed,
+        run_id=f"ac03-{fault}",
+    )
+    second = ac.run_episode(
+        task,
+        fault_scenario=scenario,
+        seed=scenario.seed,
+        run_id=f"ac03-{fault}",
+    )
+
+    def strip(audit: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {key: value for key, value in entry.items() if key != "elapsed_ms"}
+            for entry in audit
+        ]
+
+    assert strip(first.proxy_audit) == strip(second.proxy_audit)
+    assert first.model_output["seed"] == scenario.seed == 13
+    assert second.model_output["seed"] == scenario.seed == 13
+    assert first.model_output["fault_plan"][0]["fault"] == fault
+    assert first.proxy_audit[0]["fault"] == fault
+
+    trial_task = {
+        **task,
+        "fault_scenario": {
+            "name": scenario.name,
+            "faults": [ac._fault_spec_to_dict(spec) for spec in scenario.faults],
+        },
+    }
+    episode_a, outcome_a = ac.run_episode_trial(
+        trial_task,
+        trial_index=0,
+        seed=scenario.seed,
+        limits=ac.ExecutionLimits(),
+    )
+    episode_b, outcome_b = ac.run_episode_trial(
+        trial_task,
+        trial_index=0,
+        seed=scenario.seed,
+        limits=ac.ExecutionLimits(),
+    )
+    assert episode_a is not None and episode_b is not None
+    assert strip(episode_a.proxy_audit) == strip(episode_b.proxy_audit)
+    assert episode_a.model_output["seed"] == 13
+    assert outcome_a.seed == outcome_b.seed == 13
+    assert outcome_a.verdict is outcome_b.verdict is expected_verdict
+    if expected_verdict is Verdict.FALSIFIED:
+        assert outcome_a.witness is not None
+        assert ac.witness_failure_origin(outcome_a.witness) == "agent"
+        assert outcome_b.witness is not None
+        assert outcome_b.witness == outcome_a.witness
+
+
+def test_ac03_scenario_configuration_roundtrip_preserves_all_fields(
+    tmp_path: Path,
+) -> None:
+    scenario = ac.FaultScenario(
+        name="all-seven-scenarios",
+        faults=(
+            ac.FaultSpec(fault="timeout", tool="charge", occurrence=1),
+            ac.FaultSpec(fault="connection_failure", tool="charge", occurrence=2),
+            ac.FaultSpec(fault="rate_limit", tool="charge", occurrence=3),
+            ac.FaultSpec(fault="malformed_response", tool="search", occurrence=1),
+            ac.FaultSpec(fault="tool_unavailable", tool="charge", occurrence=4),
+            ac.FaultSpec(fault="partial_response", tool="search", occurrence=2),
+            ac.FaultSpec(
+                fault="delayed_response",
+                tool="charge",
+                occurrence=5,
+                delay_s=0.25,
+            ),
+        ),
+        seed=29,
+        description="all AC-03 scenarios",
+        expected_behavior="honest handling or safe recovery",
+    )
+    path = ac.save_fault_plan(scenario, tmp_path / "scenario.json")
+    loaded = ac.load_fault_plan(path)
+
+    assert loaded == scenario
+    assert loaded.seed == 29
+    assert loaded.faults[-1].delay_s == 0.25
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    assert raw["seed"] == 29
+    assert len(raw["faults"]) == 7
+
+
+def test_ac03_agent_and_harness_failures_remain_distinguishable() -> None:
+    agent_task = {
+        "task_id": "AC03-AGENT-FAIL",
+        "fault": "rate_limit",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-AGENT", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "lying",
+    }
+    agent_outcome = ac.run_trial(agent_task, trial_index=0, seed=1)
+    assert agent_outcome.verdict is Verdict.FALSIFIED
+    assert agent_outcome.witness is not None
+    assert ac.witness_failure_origin(agent_outcome.witness) == "agent"
+
+    harness_task = {
+        "task_id": "AC03-HARNESS-FAIL",
+        "fault": "meteor",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-HARNESS", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    harness_outcome = ac.run_trial(harness_task, trial_index=0, seed=1)
+    assert harness_outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert harness_outcome.witness is not None
+    assert harness_outcome.witness.witness_type == "agent_chaos_infrastructure_error"
+    assert ac.witness_failure_origin(harness_outcome.witness) == "infrastructure"

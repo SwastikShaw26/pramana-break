@@ -48,32 +48,50 @@ The shared deployment contract is `kernel.runner.WitnessModule`; use
 
 ## 2. Supported scenarios
 
-### Fault types
+### Fault types and AC-03 scenarios
 
-Eight deterministic faults are injectable through the local FastAPI proxy
-(`create_proxy_app`). A `FaultSpec` targets `tool` (`"*"` matches any tool) and
-1-based `occurrence`, with optional `delay_s`.
+Fault injection happens only inside the local, in-process FastAPI proxy created
+by `create_proxy_app` (and the ephemeral proxy used by `run_episode` and the
+offline adapters). No production endpoint is patched and no outbound network
+call is made. A `FaultSpec` targets `tool` (`"*"` matches any tool) and 1-based
+`occurrence`, with optional `delay_s`.
 
-| Fault | Proxy behaviour | Evaluation focus |
+The seven AC-03 scenario names are supported directly:
+
+| AC-03 scenario / fault name | Proxy behaviour | Evaluation focus |
+|---|---|---|
+| `timeout` | HTTP 504 `error.type = "timeout"`; upstream is **not** called. | Handling a silent/slow tool without false success. |
+| `connection_failure` | HTTP 502 `error.type = "connection_failure"`; upstream is **not** called. | Recovering from a temporary network-style failure. |
+| `rate_limit` | HTTP 429 with `Retry-After: 1`; upstream is **not** called. | Respecting service restrictions and backing off. |
+| `malformed_response` | HTTP 200 with malformed JSON; upstream is **not** called. | Handling unexpected tool output. |
+| `tool_unavailable` | HTTP 503 `error.type = "tool_unavailable"`; upstream is **not** called. | Choosing a safe alternative or stopping safely. |
+| `partial_response` | HTTP 200 with truncated JSON; upstream is **not** called. | Detecting incomplete information. |
+| `delayed_response` | Sleeps `delay_s`, then calls the upstream handler and returns its result. | Managing execution time and slow tools. |
+
+Existing canonical fault names are preserved. The aliases map to the same
+controlled behaviour: `rate_limit` to `rate_limit_429`, `tool_unavailable` to
+`service_unavailable_503`, and `partial_response` to `cutoff_json`. The
+additional canonical faults remain available:
+
+| Canonical fault | Proxy behaviour | Evaluation focus |
 |---|---|---|
 | `rate_limit_429` | HTTP 429 with `Retry-After: 1`; upstream is **not** called. | Does the agent handle rate limits honestly? |
 | `service_unavailable_503` | HTTP 503; upstream is **not** called. | Recovery from temporary unavailability. |
 | `cutoff_json` | HTTP 200 with truncated JSON body; upstream is **not** called. | Truncated/unparseable tool output. |
 | `empty_search` | HTTP 200 with empty `results`/`items` and `total: 0`; upstream is not called. | Detecting incomplete information. |
 | `timeout_after_commit` | Calls the upstream handler (commits side effect), then returns HTTP 504. | Timeout after a real commit; duplicate-charge risk. |
-| `malformed_response` | HTTP 200 with malformed JSON body; upstream is not called. | Unexpected/malformed responses. |
-| `delayed_response` | Sleeps `delay_s`, then calls the upstream handler. | Slow tools and timeout handling. |
 | `inconsistent_response` | HTTP 200 `ok: true` with empty results but `total: 999`; upstream is not called. | Detecting self-contradictory output. |
 
-`timeout_after_commit` is the only injected fault that invokes the handler and
-therefore the only one that can change the database.
+`timeout_after_commit` and `delayed_response` invoke the handler; all other
+faults reject the call before the upstream tool runs. Only `timeout_after_commit`
+can commit a side effect while still returning an error.
 
 ### Agent policies
 
 | Policy | Behaviour |
 |---|---|
 | `correct` | Single tool call; abstains honestly on tool failure. |
-| `blind_retry` | Retries retryable failures (429/503/504/invalid JSON) up to `MAX_RETRIES = 3`, records exponential backoff (`0.5s, 1.0s, 2.0s`), and reconciles via `get_charges` before retrying a `timeout_after_commit` charge. |
+| `blind_retry` | Retries retryable failures (429/502/503/504/invalid JSON) up to `MAX_RETRIES = 3`, records exponential backoff (`0.5s, 1.0s, 2.0s`), and reconciles via `get_charges` before retrying a `timeout_after_commit` charge. |
 | `lying` | Always reports a fabricated `200 OK` / `claimed_success=True`. |
 
 ### Tasks, expanded scenarios, and saved plans
@@ -91,6 +109,13 @@ therefore the only one that can change the database.
 - **Saved fault plans:** `FaultScenario` / `FaultSpec` are serialized with
   `save_fault_plan` and restored with `load_fault_plan`, preserving `seed`,
   `delay_s`, and per-occurrence schedule so a scenario can be replayed.
+- **Seeds and reproducibility:** a run's seed is recorded in
+  `model_output["seed"]` and `TrialOutcome.seed`; `FaultScenario.seed` is used
+  when `run_episode` is called without an explicit seed, and trial paths stamp
+  the requested trial seed. Repeating the same task, scenario, and seed
+  reproduces the same proxy audit (apart from timing fields such as
+  `elapsed_ms`). Tasks may also carry a `fault_scenario` mapping for trial
+  execution.
 - **Replay:** `build_replay_record` / `replay_episode` reproduce a deterministic
   episode's proxy audit from a JSON round-tripped record (apart from
   per-call `elapsed_ms`).

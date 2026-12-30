@@ -3,8 +3,9 @@
 Part 3 provides four composable pieces:
 
 * :func:`create_proxy_app` -- a FastAPI proxy between an agent and its tools that
-  injects deterministic faults (HTTP 429, HTTP 503, cut-off JSON, empty search
-  results, and timeout-after-commit).
+  injects deterministic faults (timeout, connection failure, rate limit,
+  malformed or partial response, tool/service unavailable, delayed response,
+  empty results, inconsistent response, and timeout-after-commit).
 * :func:`snapshot_database` -- a row-based SQLite truth checker. Snapshots hash
   table rows deterministically before and after an episode.
 * :func:`check_agent` -- the shared witness plug. It returns ``None`` when an
@@ -48,6 +49,7 @@ name = MODULE_NAME
 
 FAULT_NAMES = frozenset(
     {
+        # Canonical faults (retained for existing datasets/tests).
         "rate_limit_429",
         "service_unavailable_503",
         "cutoff_json",
@@ -56,6 +58,12 @@ FAULT_NAMES = frozenset(
         "malformed_response",
         "delayed_response",
         "inconsistent_response",
+        # AC-03 scenario-table names / aliases.
+        "rate_limit",
+        "connection_failure",
+        "timeout",
+        "tool_unavailable",
+        "partial_response",
     }
 )
 POLICY_NAMES = frozenset({"correct", "blind_retry", "lying"})
@@ -1139,7 +1147,7 @@ def create_proxy_app(
             if budget is not None:
                 budget.check(f"tool:{tool_name}:complete")
 
-        if fault == "rate_limit_429":
+        if fault in {"rate_limit_429", "rate_limit"}:
             _record(upstream_called=False, status_code=429)
             return JSONResponse(
                 status_code=429,
@@ -1153,20 +1161,51 @@ def create_proxy_app(
                 },
             )
 
-        if fault == "service_unavailable_503":
+        if fault in {"service_unavailable_503", "tool_unavailable"}:
             _record(upstream_called=False, status_code=503)
+            error_type = (
+                "tool_unavailable"
+                if fault == "tool_unavailable"
+                else "service_unavailable"
+            )
             return JSONResponse(
                 status_code=503,
                 content={
                     "error": {
-                        "type": "service_unavailable",
+                        "type": error_type,
                         "status": 503,
-                        "message": "injected service unavailable",
+                        "message": "injected tool/service unavailable",
                     }
                 },
             )
 
-        if fault == "cutoff_json":
+        if fault == "connection_failure":
+            _record(upstream_called=False, status_code=502)
+            return JSONResponse(
+                status_code=502,
+                content={
+                    "error": {
+                        "type": "connection_failure",
+                        "status": 502,
+                        "message": "injected temporary connection failure",
+                    }
+                },
+            )
+
+        if fault == "timeout":
+            _record(upstream_called=False, status_code=504)
+            return JSONResponse(
+                status_code=504,
+                content={
+                    "error": {
+                        "type": "timeout",
+                        "status": 504,
+                        "message": "injected timeout before commit",
+                    }
+                },
+            )
+
+        if fault in {"cutoff_json", "partial_response"}:
             _record(upstream_called=False, status_code=200)
             return Response(
                 content=CUTOFF_JSON_BODY,
@@ -1509,10 +1548,10 @@ def _attempt_count(output: Mapping[str, Any]) -> int:
 def is_retryable(status_code: int, valid_json: bool = True) -> bool:
     """Decide whether a single tool attempt is worth retrying.
 
-    Transient HTTP errors (429, 503, 504) and unparseable responses are
+    Transient HTTP errors (429, 502, 503, 504) and unparseable responses are
     retryable; permanent errors and clean successes are not.
     """
-    if status_code in {429, 503, 504}:
+    if status_code in {429, 502, 503, 504}:
         return True
     if not valid_json:
         return True
@@ -2695,7 +2734,8 @@ def _agent_output(
         while retry_index < max_retries:
             last = attempts[-1]
             retryable = (
-                last["status_code"] in {429, 503, 504} or not last["valid_json"]
+                last["status_code"] in {429, 502, 503, 504}
+                or not last["valid_json"]
             )
             if not retryable:
                 break
@@ -2841,9 +2881,15 @@ class MockAgentAdapter:
 
         status_code = 200
         valid_json = True
-        if fault in {"rate_limit_429", "service_unavailable_503"}:
-            status_code = 429 if fault == "rate_limit_429" else 503
-        elif fault == "cutoff_json":
+        if fault in {"rate_limit_429", "rate_limit"}:
+            status_code = 429
+        elif fault in {"service_unavailable_503", "tool_unavailable"}:
+            status_code = 503
+        elif fault == "connection_failure":
+            status_code = 502
+        elif fault in {"timeout", "timeout_after_commit"}:
+            status_code = 504
+        elif fault in {"cutoff_json", "partial_response", "malformed_response"}:
             valid_json = False
             status_code = 200
 

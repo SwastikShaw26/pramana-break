@@ -30,7 +30,7 @@ The following items are present in the code and have targeted tests in `tests/te
 
 - **AC-01 audit:** `docs/AGENT_CHAOS_STAGE0_AUDIT.md` records architecture, capability matrix, debt, and test gaps from the baseline.
 - **AC-02 adapters and validation:** `AgentAdapter`, `PilotAgentAdapter`, `MockAgentAdapter`, tool registry, required-argument validation, and response checks.
-- **AC-03 fault injection:** eight supported fault names, seeded scenarios, save/load, and replay support.
+- **AC-03 fault injection:** all seven AC-03 scenario names plus retained canonical faults, seeded scenarios, save/load, replay support, and controlled local-proxy-only injection.
 - **AC-04 retries and recovery:** bounded retries, retry classification, duplicate-action detection, and recovery tests.
 - **AC-05 independent state:** SQLite snapshots, `verify_final_state`, incomplete/side-effect checks, and false-success checks.
 - **AC-06 trace and replay:** ordered sanitized traces, PII/credential redaction, timing, run IDs, trace cap, and replay helper.
@@ -42,7 +42,7 @@ The following items are present in the code and have targeted tests in `tests/te
 Roadmap sections 4.1–4.6 are **not all complete**:
 
 - **4.1 scenario coverage — partial.** The 30-task baseline and 10 expanded scenarios cover positive, negative, boundary, adversarial, infrastructure/abstention, and reproducibility cases. There are no rollback or compensation scenarios.
-- **4.2 fault injection — present.** The module has all eight documented fault kinds, seeded fault plans, and replay support.
+- **4.2 fault injection — present.** The module supports the seven AC-03 scenario names and retained canonical fault kinds, seeded fault plans, save/load, and replay support.
 - **4.3 controlled interaction and trace capture — partial.** The offline pilot/mock adapters and sanitized tool-call traces work. The system does not have a general multi-step agent action/approval framework or live-provider integration.
 - **4.4 independent state checks — partial.** Current state verification focuses on the synthetic charges table, duplicate charges, incomplete charge writes, and false success. It does not verify generalized multi-step transactions or rollback.
 - **4.5 reproducibility — mostly present.** K-trial consistency and comparison helpers exist; the adapter comparison path was corrected to run the selected adapter. Comparison remains limited to the built-in pilot/mock modes.
