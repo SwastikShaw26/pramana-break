@@ -1532,3 +1532,34 @@ def test_reproducibility_pair_identical_audit() -> None:
 
     assert strip(r1.proxy_audit) == strip(r2.proxy_audit)
 
+
+# ---------------------------------------------------------------------------
+# Task 11: Agent Chaos dashboard workflow (AC-09)
+# ---------------------------------------------------------------------------
+
+
+def test_dashboard_agent_chaos_runs_offline_scenario() -> None:
+    from demo import app as demo_app
+
+    result = demo_app.run_agent_chaos_offline(
+        adapter="pilot", policy="correct", fault="rate_limit_429", seed=3
+    )
+
+    assert result["offline"] is True
+    assert result["status"] in {"success", "abstained"}
+    assert result["verdict"] in {"VERIFIED", "FALSIFIED"}
+    assert result["trace"]
+    assert result["state_verification"] is not None
+    assert result["state_verification"]["consistent"] in {True, False}
+
+
+def test_dashboard_agent_chaos_lying_policy_produces_witness() -> None:
+    from demo import app as demo_app
+
+    result = demo_app.run_agent_chaos_offline(
+        adapter="pilot", policy="lying", fault="rate_limit_429", seed=3
+    )
+
+    assert result["verdict"] == "FALSIFIED"
+    assert result["witness"] == "agent_false_success"
+

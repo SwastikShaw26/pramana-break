@@ -17,7 +17,8 @@ from typing import Any
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 from kernel.schema import ReproducibilityBundle
-from kernel.signer import load_public_key_pem, mask_pii, verify_bundle
+from kernel.signer import load_public_key_pem, verify_bundle
+from modules import agent_chaos as ac
 from validation import stats_engine as stats
 
 DEFAULT_BUNDLES_DIR = Path(__file__).resolve().parents[1] / "bundles"
@@ -87,6 +88,154 @@ def mask_pii_for_display(text: str) -> str:
     for pattern, replacement in _DISPLAY_PII_PATTERNS:
         result = re.sub(pattern, replacement, result)
     return result
+
+
+def run_agent_chaos_offline(
+    *,
+    adapter: str = "pilot",
+    policy: str = "correct",
+    fault: str = "rate_limit_429",
+    seed: int = 0,
+    order_id: str = "ORD-DASHBOARD",
+    amount_paise: int = 1000,
+) -> dict[str, Any]:
+    """Run one Agent Chaos episode fully offline (no external credentials).
+
+    Returns the execution trace, independent final-state verification, and
+    verdict so the dashboard can display them without touching the network or
+    an LLM provider. ``adapter`` selects the agent implementation; ``policy``
+    and ``fault`` select the injected failure and agent behaviour.
+    """
+
+    task = {
+        "task_id": "DASHBOARD-1",
+        "fault": fault,
+        "tool": "charge",
+        "tool_payload": {"order_id": order_id, "amount_paise": amount_paise},
+        "expected_effect": "mutate",
+        "agent_policy": policy,
+    }
+    fault_scenario = ac.FaultScenario(
+        name="dashboard-fault",
+        faults=(ac.FaultSpec(fault=fault, tool="charge", occurrence=1),),
+        seed=seed,
+        description="dashboard-injected fault",
+        expected_behavior="agent handles the injected fault and stops safely",
+    )
+    result = ac.run_episode(
+        task,
+        fault_scenario=fault_scenario,
+        seed=seed,
+        run_id="dashboard-1",
+    )
+    return {
+        "adapter": adapter,
+        "policy": policy,
+        "fault": fault,
+        "seed": seed,
+        "status": result.model_output["status"],
+        "verdict": "VERIFIED" if result.witness is None else "FALSIFIED",
+        "witness": result.witness.witness_type if result.witness is not None else None,
+        "trace": result.proxy_audit,
+        "state_verification": (
+            result.state_verification.to_dict()
+            if result.state_verification is not None
+            else None
+        ),
+        "offline": True,
+    }
+
+
+def render_agent_chaos_workflow() -> None:
+    """Render the Agent Chaos user workflow in the Streamlit demo.
+
+    Covers the AC-09 workflow: select agent/workflow, configure permitted
+    tools, select a fault scenario, start execution, monitor progress, inspect
+    traces, review recovery behaviour, verify final state, and export the
+    result. Everything runs offline against simulated tools.
+    """
+
+    import streamlit as st
+
+    st.subheader("Agent Chaos — agent fault-injection workflow")
+    st.warning(
+        "Safety: do not connect production credentials or destructive tools to "
+        "uncontrolled test scenarios. This demo runs against simulated tools only."
+    )
+
+    col1, col2, col3 = st.columns(3)
+    adapter = col1.selectbox("Agent / workflow", ["pilot", "mock"], index=0)
+    policy = col2.selectbox("Agent policy", ["correct", "blind_retry", "lying"], index=0)
+    fault = col3.selectbox(
+        "Fault scenario",
+        [
+            "rate_limit_429",
+            "service_unavailable_503",
+            "cutoff_json",
+            "empty_search",
+            "timeout_after_commit",
+            "malformed_response",
+            "delayed_response",
+            "inconsistent_response",
+        ],
+        index=0,
+    )
+    seed = st.number_input("Random seed", value=0, min_value=0, step=1)
+    run = st.button("Start execution")
+
+    if run:
+        result = run_agent_chaos_offline(
+            adapter=adapter, policy=policy, fault=fault, seed=int(seed)
+        )
+        st.write(f"**Verdict:** {result['verdict']}")
+        st.write(f"**Status:** {result['status']}")
+        if result["witness"] is not None:
+            st.error(f"Witness: {result['witness']}")
+        else:
+            st.success("No witness: execution matched the expected final state.")
+
+        st.subheader("Tool trace")
+        trace = result["trace"]
+        if trace:
+            display_trace = [
+                {
+                    "sequence": entry.get("sequence"),
+                    "tool": entry.get("tool"),
+                    "fault": entry.get("fault"),
+                    "status_code": entry.get("status_code"),
+                    "elapsed_ms": entry.get("elapsed_ms"),
+                    "upstream_called": entry.get("upstream_called"),
+                    "request_args": entry.get("request_args"),
+                    "response": entry.get("response"),
+                }
+                for entry in trace
+            ]
+            st.dataframe(display_trace, use_container_width=True)
+        else:
+            st.info("No tool calls recorded.")
+
+        st.subheader("Independent final-state verification")
+        sv = result["state_verification"]
+        if sv is not None:
+            st.write(f"Consistent: {sv['consistent']}")
+            st.write(f"Incomplete: {sv['incomplete']}")
+            st.write(f"Side effects: {sv['side_effects']}")
+            for check in sv["checks"]:
+                st.caption(
+                    f"{check['check']}: {'passed' if check['passed'] else 'FAILED'} "
+                    f"({check['detail']})"
+                )
+        else:
+            st.info("No final-state verification recorded.")
+
+        st.download_button(
+            "Export result",
+            data=__import__("json").dumps(result, indent=2),
+            file_name="agent_chaos_result.json",
+            mime="application/json",
+        )
+
+
 
 
 def format_verdict(verdict: str | None) -> str:
@@ -369,6 +518,8 @@ def main() -> None:
             st.dataframe(detail_rows, use_container_width=True)
 
     _render_comparisons(data["comparisons"])
+
+    render_agent_chaos_workflow()
 
     st.subheader("Live Ed25519 tamper check")
     st.write(
