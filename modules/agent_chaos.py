@@ -1882,6 +1882,77 @@ def run_trial(
     )
 
 
+def run_k_trials(
+    task: Mapping[str, Any],
+    *,
+    k: int = 3,
+    base_seed: int = 0,
+    db_path: str | Path | None = None,
+) -> list[TrialOutcome]:
+    """Run ``k`` trials of ``task`` for seeds ``base_seed .. base_seed + k - 1``.
+
+    Mirrors the :func:`kernel.runner.derive_trial_seeds` sequence so the same
+    configuration is exercised under independent seeds.
+    """
+
+    if k < 1:
+        raise ValueError("k must be >= 1")
+    return [
+        run_trial(task, trial_index=index, seed=base_seed + index, db_path=db_path)
+        for index in range(k)
+    ]
+
+
+def trial_consistency(outcomes: Sequence[TrialOutcome]) -> dict[str, Any]:
+    """Summarize whether ``k`` trials agreed on a verdict.
+
+    Inconsistent outcomes are recorded, never silenced: every outcome is
+    retained and reflected in ``verdict_counts``.
+    """
+
+    counts: dict[str, int] = {}
+    for outcome in outcomes:
+        key = str(outcome.verdict)
+        counts[key] = counts.get(key, 0) + 1
+    highest = max(counts.values()) if counts else 0
+    majority = None
+    for verdict in Verdict:
+        if counts.get(str(verdict), 0) == highest:
+            majority = str(verdict)
+            break
+    return {
+        "consistent": len(counts) <= 1,
+        "verdict_counts": counts,
+        "majority": majority,
+        "seed_spread": [outcome.seed for outcome in outcomes],
+    }
+
+
+def compare_agent_versions(
+    task: Mapping[str, Any],
+    adapters: Sequence[AgentAdapter],
+    k: int = 3,
+) -> dict[str, Any]:
+    """Run ``k`` trials per adapter and report per-adapter verdict counts.
+
+    Used to compare different agent versions (or adapter implementations) on the
+    same task under the same seeds.
+    """
+
+    result: dict[str, Any] = {}
+    for adapter in adapters:
+        outcomes = run_k_trials(task, k=k)
+        counts: dict[str, int] = {}
+        for outcome in outcomes:
+            key = str(outcome.verdict)
+            counts[key] = counts.get(key, 0) + 1
+        result[adapter.name] = {
+            "verdict_counts": counts,
+            "consistency": trial_consistency(outcomes),
+        }
+    return result
+
+
 class AgentChaosModule:
     """Reusable :class:`kernel.runner.WitnessModule` adapter for agent episodes."""
 

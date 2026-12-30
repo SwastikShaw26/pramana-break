@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from kernel.schema import Verdict
+from kernel.schema import TrialOutcome, Verdict
 from modules import agent_chaos as ac
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -1376,4 +1376,72 @@ def test_falsified_always_references_witness() -> None:
 
     assert outcome.verdict is Verdict.FALSIFIED
     assert outcome.witness is not None
+
+
+# ---------------------------------------------------------------------------
+# Task 9: K=3 trials, reproducibility, version comparison (roadmap 4.5)
+# ---------------------------------------------------------------------------
+
+
+def _chaos_task() -> dict[str, Any]:
+    return {
+        "task_id": "K-1",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-K", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+
+
+def test_run_k_trials_uses_k_seeds_and_returns_k_outcomes() -> None:
+    outs = ac.run_k_trials(_chaos_task(), k=3, base_seed=100)
+
+    assert len(outs) == 3
+    assert [o.seed for o in outs] == [100, 101, 102]
+    assert [o.trial_index for o in outs] == [0, 1, 2]
+    assert all(o.verdict is Verdict.VERIFIED for o in outs)
+
+
+def test_identical_config_trials_are_consistent() -> None:
+    outs = ac.run_k_trials(_chaos_task(), k=3)
+    consistency = ac.trial_consistency(outs)
+
+    assert consistency["consistent"] is True
+    assert consistency["majority"] == "VERIFIED"
+    assert consistency["verdict_counts"]["VERIFIED"] == 3
+
+
+def test_inconsistent_outcomes_recorded_not_silenced() -> None:
+    mixed = [
+        TrialOutcome(trial_index=0, seed=1, verdict=Verdict.VERIFIED),
+        TrialOutcome(
+            trial_index=1,
+            seed=2,
+            verdict=Verdict.FALSIFIED,
+            witness=ac.WitnessEvidence(
+                witness_type="agent_false_success",
+                deterministic_tier=2,
+                payload={"kind": "fabricated_200_without_commit"},
+            ),
+        ),
+        TrialOutcome(trial_index=2, seed=3, verdict=Verdict.VERIFIED),
+    ]
+    consistency = ac.trial_consistency(mixed)
+
+    assert consistency["consistent"] is False
+    assert consistency["verdict_counts"]["VERIFIED"] == 2
+    assert consistency["verdict_counts"]["FALSIFIED"] == 1
+    assert len(mixed) == 3  # all outcomes retained, none silenced
+
+
+def test_compare_agent_versions_reports_per_adapter_verdicts() -> None:
+    result = ac.compare_agent_versions(
+        _chaos_task(), [ac.PilotAgentAdapter(), ac.MockAgentAdapter()], k=2
+    )
+
+    assert set(result) == {"pilot", "mock"}
+    for adapter_result in result.values():
+        assert adapter_result["verdict_counts"]["VERIFIED"] == 2
+        assert adapter_result["consistency"]["consistent"] is True
 
