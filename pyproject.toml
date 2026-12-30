@@ -9,7 +9,7 @@ description = "Witness-first verification benchmark for breaking LLM claims, cod
 readme = "README.md"
 license = "Apache-2.0"
 license-files = ["LICENSE"]
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.13"
 authors = [{ name = "Pramana-Break Team" }]
 dependencies = [
     "pydantic>=2.6",
@@ -29,6 +29,10 @@ dependencies = [
 dev = [
     "pytest>=8.0",
     "ruff>=0.4",
+]
+ml = [
+    "torch>=2.0",
+    "transformers>=4.40,<5.0",
 ]
 
 [tool.setuptools.packages.find]

@@ -1,46 +1,73 @@
-"""Statistical validation engine (owner: ``part3-agent-stats``).
+"""Statistical validation engine for Pramana-Break.
 
-Reads sealed :class:`~kernel.schema.ReproducibilityBundle` JSON files and computes:
-
-* fail@k and percentile bootstrap confidence intervals;
-* paired McNemar tests (exact or chi-square) for binary pass/fail outcomes;
-* Stuart-Maxwell tests for paired multi-category verdicts;
-* aggregate calibration/cost summaries and a strict ``< 30%`` verification-cost
-  budget check.
+The core helpers operate on the locked kernel contracts
+(:class:`kernel.schema.TrialOutcome` and :class:`kernel.schema.ReproducibilityBundle`)
+and use only the Python standard library so bootstrap results are reproducible across
+platforms. Phase 2 additions provide paired McNemar / Stuart-Maxwell tests, bundle
+loading, and an aggregate verification-cost budget check.
 """
 
 from __future__ import annotations
 
 import math
+import random
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
-import numpy as np
-from scipy.stats import binomtest, chi2
+from kernel.schema import CALIBRATION_PAYOFF, ReproducibilityBundle, TrialOutcome, Verdict
 
-from kernel.schema import ReproducibilityBundle, TrialOutcome, Verdict
 
-# ---------------------------------------------------------------------------
-# Basic estimators
-# ---------------------------------------------------------------------------
+def _validate_positive_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be an integer")
+    if value < 1:
+        raise ValueError(f"{name} must be >= 1")
+    return value
+
+
+def _failure_rate(trials: Sequence[TrialOutcome]) -> float:
+    """Return the observed non-VERIFIED fraction, or 0.0 for no trials."""
+
+    if not trials:
+        return 0.0
+    failures = sum(1 for trial in trials if trial.verdict is not Verdict.VERIFIED)
+    return failures / len(trials)
 
 
 def fail_at_k(trials: Sequence[TrialOutcome], k: int) -> float:
     """Estimate the probability that at least one of ``k`` trials fails.
 
-    Uses the empirical per-trial failure rate across ``trials`` and assumes
-    independent trials: ``1 - (1 - p_fail) ** k``. An empty trial sequence has
-    an estimated failure probability of ``0.0``.
+    A trial fails when its verdict is anything other than ``VERIFIED``. The
+    observed per-trial failure rate ``p`` is combined with the independence
+    estimate ``1 - (1 - p) ** k``. ``k`` must be a positive integer. An empty
+    sequence has no observed failures and returns ``0.0``, matching
+    :attr:`kernel.schema.ReproducibilityBundle.fail_at_k`.
     """
 
-    if k < 1:
-        raise ValueError("k must be >= 1")
-    if not trials:
+    k = _validate_positive_int(k, "k")
+    rate = _failure_rate(trials)
+    if rate == 0.0:
         return 0.0
-    failures = sum(1 for trial in trials if trial.verdict is not Verdict.VERIFIED)
-    p_fail = failures / len(trials)
-    return float(1.0 - (1.0 - p_fail) ** k)
+    if rate == 1.0:
+        return 1.0
+    estimate = 1.0 - (1.0 - rate) ** k
+    return min(1.0, max(0.0, estimate))
+
+
+def _percentile(sorted_values: Sequence[float], quantile: float) -> float:
+    if len(sorted_values) == 1:
+        return float(sorted_values[0])
+    position = (len(sorted_values) - 1) * quantile
+    lower = math.floor(position)
+    upper = math.ceil(position)
+    if lower == upper:
+        return float(sorted_values[lower])
+    weight = position - lower
+    return float(
+        sorted_values[lower] * (1.0 - weight) + sorted_values[upper] * weight
+    )
 
 
 def bootstrap_mean_ci(
@@ -50,21 +77,124 @@ def bootstrap_mean_ci(
     n_resamples: int = 2000,
     seed: int = 0,
 ) -> tuple[float, float]:
-    """Return a deterministic percentile bootstrap CI for the mean of ``values``."""
+    """Return a percentile bootstrap confidence interval for the mean.
 
-    if not values:
-        raise ValueError("values must not be empty")
-    if not 0.0 < confidence < 1.0:
-        raise ValueError("confidence must be between 0 and 1")
-    if n_resamples < 1:
-        raise ValueError("n_resamples must be >= 1")
-    array = np.asarray(values, dtype=float)
-    rng = np.random.default_rng(seed)
-    indices = rng.integers(0, len(array), size=(n_resamples, len(array)))
-    means = array[indices].mean(axis=1)
-    alpha = (1.0 - confidence) / 2.0
-    lower, upper = np.quantile(means, [alpha, 1.0 - alpha])
-    return float(lower), float(upper)
+    Resamples of the same size as ``values`` are drawn with replacement using
+    ``random.Random(seed)``. ``confidence`` must lie strictly between 0 and 1.
+    Empty, non-finite, or non-numeric samples raise ``ValueError``/``TypeError``
+    because an interval cannot be estimated without observations.
+    """
+
+    if (
+        isinstance(confidence, bool)
+        or not isinstance(confidence, (int, float))
+        or not math.isfinite(float(confidence))
+        or not 0.0 < float(confidence) < 1.0
+    ):
+        raise ValueError("confidence must be a finite number strictly between 0 and 1")
+    n_resamples = _validate_positive_int(n_resamples, "n_resamples")
+    if isinstance(seed, bool) or not isinstance(seed, int):
+        raise TypeError("seed must be an integer")
+
+    sample: list[float] = []
+    for index, value in enumerate(values):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(f"values[{index}] must be numeric")
+        numeric = float(value)
+        if not math.isfinite(numeric):
+            raise ValueError(f"values[{index}] must be finite")
+        sample.append(numeric)
+    if not sample:
+        raise ValueError("bootstrap_mean_ci requires at least one value")
+
+    size = len(sample)
+    rng = random.Random(seed)
+    means: list[float] = []
+    for _ in range(n_resamples):
+        resample = rng.choices(sample, k=size)
+        means.append(sum(resample) / size)
+    means.sort()
+
+    alpha = 1.0 - float(confidence)
+    lower = _percentile(means, alpha / 2.0)
+    upper = _percentile(means, 1.0 - alpha / 2.0)
+    return (lower, upper)
+
+
+def _aggregate_cost_ratio(
+    bundles: Sequence[ReproducibilityBundle],
+) -> tuple[float, float, float]:
+    generation = float(sum(bundle.total_generation_cost_usd for bundle in bundles))
+    verification = float(sum(bundle.total_verification_cost_usd for bundle in bundles))
+    if generation <= 0.0:
+        ratio = 0.0 if verification <= 0.0 else math.inf
+    else:
+        ratio = verification / generation
+    return generation, verification, ratio
+
+
+def calibration_summary(
+    bundles: Sequence[ReproducibilityBundle],
+) -> dict[str, Any]:
+    """Aggregate calibration score, fail@k, and cost ratio across ``bundles``.
+
+    ``calibration_score`` is the pooled mean payoff over all scorable trials
+    (trials whose verdict has a non-``None`` calibration payoff). Bundles with
+    no scorable trials contribute no calibration observations. ``fail_at_k`` is
+    the pooled non-``VERIFIED`` fraction over all trials.
+    """
+
+    verdict_counts = {verdict.value: 0 for verdict in Verdict}
+    all_trials: list[TrialOutcome] = []
+    scorable_payoffs: list[float] = []
+    for bundle in bundles:
+        if not isinstance(bundle, ReproducibilityBundle):
+            raise TypeError("bundles must contain ReproducibilityBundle instances")
+        for trial in bundle.trials:
+            all_trials.append(trial)
+            verdict_counts[trial.verdict.value] += 1
+            payoff = CALIBRATION_PAYOFF[trial.verdict]
+            if payoff is not None:
+                scorable_payoffs.append(payoff)
+
+    n_bundles = len(bundles)
+    n_trials = len(all_trials)
+    total_generation = sum(bundle.total_generation_cost_usd for bundle in bundles)
+    total_verification = sum(bundle.total_verification_cost_usd for bundle in bundles)
+    if total_generation <= 0.0:
+        cost_ratio = 0.0 if total_verification <= 0.0 else math.inf
+    else:
+        cost_ratio = total_verification / total_generation
+
+    bundle_fail_rates = [bundle.fail_at_k for bundle in bundles]
+    bundle_scores = [bundle.calibration_score for bundle in bundles]
+    return {
+        "n_bundles": n_bundles,
+        "n_trials": n_trials,
+        "n_scorable_trials": len(scorable_payoffs),
+        "verdict_counts": verdict_counts,
+        "calibration_score": (
+            sum(scorable_payoffs) / len(scorable_payoffs) if scorable_payoffs else 0.0
+        ),
+        "mean_bundle_calibration_score": (
+            sum(bundle_scores) / n_bundles if n_bundles else 0.0
+        ),
+        "fail_at_k": _failure_rate(all_trials),
+        "mean_bundle_fail_at_k": (
+            sum(bundle_fail_rates) / n_bundles if n_bundles else 0.0
+        ),
+        "total_generation_cost_usd": total_generation,
+        "total_verification_cost_usd": total_verification,
+        "cost_ratio": cost_ratio,
+        "n_abstentions": verdict_counts[Verdict.CALIBRATED_ABSTENTION.value],
+        "n_human_review": verdict_counts[Verdict.HUMAN_REVIEW_REQUIRED.value],
+        "insufficient_data": n_bundles == 0 or n_trials == 0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Verification-cost budget check
+# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -79,16 +209,6 @@ class CostRatioResult:
     n_bundles: int
 
 
-def _aggregate_cost_ratio(bundles: Sequence[ReproducibilityBundle]) -> tuple[float, float, float]:
-    generation = float(sum(bundle.total_generation_cost_usd for bundle in bundles))
-    verification = float(sum(bundle.total_verification_cost_usd for bundle in bundles))
-    if generation <= 0.0:
-        ratio = 0.0 if verification <= 0.0 else math.inf
-    else:
-        ratio = verification / generation
-    return generation, verification, ratio
-
-
 def cost_ratio_check(
     bundles: Sequence[ReproducibilityBundle],
     *,
@@ -96,51 +216,23 @@ def cost_ratio_check(
 ) -> CostRatioResult:
     """Check that aggregate verification cost is strictly below ``budget``."""
 
-    if budget <= 0.0:
-        raise ValueError("budget must be > 0")
+    if isinstance(budget, bool) or not isinstance(budget, (int, float)):
+        raise TypeError("budget must be a finite number")
+    if not math.isfinite(float(budget)) or budget <= 0.0:
+        raise ValueError("budget must be finite and > 0")
+    for bundle in bundles:
+        if not isinstance(bundle, ReproducibilityBundle):
+            raise TypeError("bundles must contain ReproducibilityBundle instances")
     generation, verification, ratio = _aggregate_cost_ratio(bundles)
     within_budget = bool(bundles) and math.isfinite(ratio) and ratio < budget
     return CostRatioResult(
         total_generation_cost_usd=generation,
         total_verification_cost_usd=verification,
         ratio=ratio,
-        budget=budget,
+        budget=float(budget),
         within_budget=within_budget,
         n_bundles=len(bundles),
     )
-
-
-def calibration_summary(
-    bundles: Sequence[ReproducibilityBundle],
-) -> dict[str, float]:
-    """Aggregate calibration score, fail@k, and cost ratio across ``bundles``."""
-
-    n_bundles = len(bundles)
-    n_trials = sum(len(bundle.trials) for bundle in bundles)
-    if n_bundles == 0:
-        return {
-            "n_bundles": 0.0,
-            "n_trials": 0.0,
-            "mean_calibration_score": 0.0,
-            "mean_fail_at_k": 0.0,
-            "total_generation_cost_usd": 0.0,
-            "total_verification_cost_usd": 0.0,
-            "cost_ratio": 0.0,
-        }
-    generation, verification, ratio = _aggregate_cost_ratio(bundles)
-    return {
-        "n_bundles": float(n_bundles),
-        "n_trials": float(n_trials),
-        "mean_calibration_score": float(
-            sum(bundle.calibration_score for bundle in bundles) / n_bundles
-        ),
-        "mean_fail_at_k": float(
-            sum(bundle.fail_at_k for bundle in bundles) / n_bundles
-        ),
-        "total_generation_cost_usd": generation,
-        "total_verification_cost_usd": verification,
-        "cost_ratio": ratio,
-    }
 
 
 # ---------------------------------------------------------------------------
@@ -178,14 +270,20 @@ def mcnemar_test(
     ``correction`` applies Yates' continuity correction to the chi-square form.
     """
 
+    if exact is not None and not isinstance(exact, bool):
+        raise TypeError("exact must be a bool or None")
+    if not isinstance(correction, bool):
+        raise TypeError("correction must be a bool")
     if len(a) != len(b):
         raise ValueError("paired sequences must have the same length")
     if not a:
         raise ValueError("paired sequences must not be empty")
     both_pass = both_fail = a_pass_b_fail = a_fail_b_pass = 0
-    for left, right in zip(a, b, strict=True):
-        left_b = bool(left)
-        right_b = bool(right)
+    for index, (left, right) in enumerate(zip(a, b, strict=True)):
+        if not isinstance(left, bool) or not isinstance(right, bool):
+            raise TypeError(f"paired sequences must contain booleans (index {index})")
+        left_b = left
+        right_b = right
         if left_b and right_b:
             both_pass += 1
         elif left_b and not right_b:
@@ -212,6 +310,8 @@ def mcnemar_test(
         )
 
     if use_exact:
+        from scipy.stats import binomtest
+
         p_value = float(
             binomtest(a_pass_b_fail, discordant, 0.5, alternative="two-sided").pvalue
         )
@@ -235,6 +335,8 @@ def mcnemar_test(
     else:
         statistic = difference * difference / discordant
         method = "chi2"
+    from scipy.stats import chi2
+
     p_value = float(chi2.sf(statistic, 1))
     return McNemarResult(
         both_pass=both_pass,
@@ -303,12 +405,16 @@ def stuart_maxwell_test(
     col_totals = [sum(matrix[row][col] for row in range(k)) for col in range(k)]
     differences = [row_totals[i] - col_totals[i] for i in range(k)]
     df = k - 1
+    import numpy as np
+
     reduced_d = np.asarray(differences[:df], dtype=float)
 
     if not np.any(reduced_d):
         statistic = 0.0
         p_value = 1.0
     else:
+        from scipy.stats import chi2
+
         covariance = np.zeros((df, df), dtype=float)
         for i in range(df):
             for j in range(df):
@@ -349,6 +455,7 @@ def load_bundles(bundles_dir: str | Path = Path("bundles")) -> list[Reproducibil
     return [
         ReproducibilityBundle.model_validate_json(path.read_text(encoding="utf-8"))
         for path in sorted(directory.glob("*.json"))
+        if path.is_file()
     ]
 
 
