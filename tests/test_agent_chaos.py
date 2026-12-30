@@ -1287,3 +1287,93 @@ def test_sensitive_info_absent_from_trace() -> None:
         for entry in result.proxy_audit
     )
 
+
+# ---------------------------------------------------------------------------
+# Task 8: Verdict integrity — separate infra errors from agent failures (AC-08)
+# ---------------------------------------------------------------------------
+
+
+def test_unknown_fault_inside_trial_returns_calibrated_abstention_not_crash() -> None:
+    task = {
+        "task_id": "INFRA-1",
+        "fault": "meteor",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-I", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    outcome = ac.AgentChaosModule().run_trial(task, trial_index=0, seed=1)
+
+    assert outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "agent_chaos_infrastructure_error"
+    assert outcome.witness.deterministic_tier == 0
+
+
+def test_harness_exception_is_never_falsified() -> None:
+    task = {
+        "task_id": "INFRA-2",
+        "fault": "rate_limit_429",
+        "tool": "no_such_tool",
+        "tool_payload": {"order_id": "ORD-I2", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    outcome = ac.AgentChaosModule().run_trial(task, trial_index=0, seed=2)
+
+    assert outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "agent_chaos_infrastructure_error"
+
+
+def test_evidence_complete_flags_incomplete_output() -> None:
+    assert ac.evidence_complete({"proxy_audit": [], "db_before": {}, "db_after": {}}) is False
+    assert ac.evidence_complete({"db_before": {}, "db_after": {}}) is False
+    assert ac.evidence_complete({"proxy_audit": [{"tool": "charge"}], "db_after": {}}) is False
+    assert ac.evidence_complete(
+        {"proxy_audit": [{"tool": "charge"}], "db_before": {}, "db_after": {}}
+    ) is True
+
+
+def test_missing_db_evidence_never_false_positive() -> None:
+    output = {"status": "success", "claimed_success": True}
+    # No database snapshots: check_agent must stay conservative (no bug proven).
+    assert ac.check_agent({"expected_effect": "mutate"}, output) is None
+
+
+def test_missing_execution_evidence_never_verified(monkeypatch) -> None:
+    # Force run_episode to return output missing the proxy audit: run_trial must
+    # not return VERIFIED without execution evidence.
+    import modules.agent_chaos as ac_mod
+
+    real_run_episode = ac_mod.run_episode
+
+    def fake_run_episode(task, *args, **kwargs):
+        result = real_run_episode(task, *args, **kwargs)
+        result.model_output.pop("proxy_audit", None)
+        return result
+
+    monkeypatch.setattr(ac_mod, "run_episode", fake_run_episode)
+    task = {
+        "task_id": "MISSING-1",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-M", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    outcome = ac.AgentChaosModule().run_trial(task, trial_index=0, seed=3)
+
+    assert outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "missing_execution_evidence"
+
+
+def test_falsified_always_references_witness() -> None:
+    tasks = json.loads((REPO_ROOT / "datasets" / "agent_30.json").read_text(encoding="utf-8"))
+    lying = next(t for t in tasks if t["agent_policy"] == "lying")
+    outcome = ac.run_trial(lying, trial_index=0, seed=7)
+
+    assert outcome.verdict is Verdict.FALSIFIED
+    assert outcome.witness is not None
+

@@ -1778,6 +1778,76 @@ def _cost_from_task(task: Mapping[str, Any], key: str, default: float) -> float:
     return float(value)
 
 
+def classify_runtime_error(
+    exc: BaseException,
+) -> tuple[Verdict, WitnessEvidence]:
+    """Classify a harness/infrastructure error as calibrated abstention.
+
+    Infrastructure and execution errors are never proof of an agent failure or
+    proof of success: they are routed to ``CALIBRATED_ABSTENTION`` with a
+    deterministic tier-0 witness and never raised out of :func:`run_trial`.
+    """
+
+    return Verdict.CALIBRATED_ABSTENTION, WitnessEvidence(
+        witness_type="agent_chaos_infrastructure_error",
+        deterministic_tier=0,
+        payload={
+            "error_type": type(exc).__name__,
+            "message": sanitize_payload(str(exc)),
+            "stage": "execution",
+        },
+    )
+
+
+def evidence_complete(output: Mapping[str, Any]) -> bool:
+    """Return True when ``output`` carries the minimum execution evidence.
+
+    A non-empty proxy audit and both database snapshots must be present. Missing
+    evidence must never result in a positive verdict.
+    """
+
+    if not isinstance(output, Mapping):
+        return False
+    audit = output.get("proxy_audit")
+    if not isinstance(audit, Sequence) or isinstance(audit, (str, bytes)):
+        return False
+    if len(audit) == 0:
+        return False
+    return output.get("db_before") is not None and output.get("db_after") is not None
+
+
+def _missing_evidence_witness() -> WitnessEvidence:
+    return WitnessEvidence(
+        witness_type="missing_execution_evidence",
+        deterministic_tier=0,
+        payload={
+            "detail": "execution evidence incomplete: proxy audit or database snapshots missing"
+        },
+    )
+
+
+def _trial_outcome(
+    task: Mapping[str, Any],
+    *,
+    trial_index: int,
+    seed: int,
+    verdict: Verdict,
+    witness: WitnessEvidence | None,
+) -> TrialOutcome:
+    return TrialOutcome(
+        trial_index=trial_index,
+        seed=seed,
+        verdict=verdict,
+        witness=witness,
+        verification_cost_usd=_cost_from_task(
+            task, "verification_cost_usd", DEFAULT_VERIFICATION_COST_USD
+        ),
+        generation_cost_usd=_cost_from_task(
+            task, "generation_cost_usd", DEFAULT_GENERATION_COST_USD
+        ),
+    )
+
+
 def run_trial(
     task: Mapping[str, Any],
     *,
@@ -1789,19 +1859,26 @@ def run_trial(
     """Run one chaos-agent trial for ``task`` and return a schema outcome."""
 
     del client  # deterministic pilot runner does not call an external LLM
-    result = run_episode(task, db_path=db_path)
+    try:
+        result = run_episode(task, db_path=db_path)
+    except Exception as exc:  # infrastructure/harness failure -> abstain, never falsify
+        verdict, witness = classify_runtime_error(exc)
+        return _trial_outcome(
+            task, trial_index=trial_index, seed=seed, verdict=verdict, witness=witness
+        )
+
+    if not evidence_complete(result.model_output):
+        return _trial_outcome(
+            task,
+            trial_index=trial_index,
+            seed=seed,
+            verdict=Verdict.CALIBRATED_ABSTENTION,
+            witness=_missing_evidence_witness(),
+        )
+
     verdict = Verdict.FALSIFIED if result.witness is not None else Verdict.VERIFIED
-    return TrialOutcome(
-        trial_index=trial_index,
-        seed=seed,
-        verdict=verdict,
-        witness=result.witness,
-        verification_cost_usd=_cost_from_task(
-            task, "verification_cost_usd", DEFAULT_VERIFICATION_COST_USD
-        ),
-        generation_cost_usd=_cost_from_task(
-            task, "generation_cost_usd", DEFAULT_GENERATION_COST_USD
-        ),
+    return _trial_outcome(
+        task, trial_index=trial_index, seed=seed, verdict=verdict, witness=result.witness
     )
 
 
