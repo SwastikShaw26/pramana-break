@@ -2773,3 +2773,236 @@ def test_scenario_expected_state_verified_in_episode() -> None:
     assert expected_check.passed is True
     assert result.model_output["state_verification"]["partial"] is False
     assert "side_effect_details" in result.model_output["state_verification"]
+
+
+# ---------------------------------------------------------------------------
+# AC-06: Execution trace completeness, limits, redaction, and replay
+# ---------------------------------------------------------------------------
+
+
+def test_trace_entries_carry_run_and_correlation_ids() -> None:
+    task = {
+        "task_id": "TRACE-IDS",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-IDS", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    result = ac.run_episode(task)
+
+    entry = result.proxy_audit[0]
+    assert isinstance(entry["run_id"], str) and entry["run_id"]
+    assert isinstance(entry["correlation_id"], str) and entry["correlation_id"]
+    assert result.run_id == entry["run_id"]
+    assert result.correlation_id == entry["correlation_id"]
+    assert result.model_output["run_id"] == result.run_id
+    assert result.model_output["correlation_id"] == result.correlation_id
+    assert result.model_output["correlation_id"].startswith(result.run_id)
+    assert result.duration_ms is not None and result.duration_ms >= 0
+    assert result.model_output["duration_ms"] == result.duration_ms
+    assert result.model_output["fault_plan"] == [
+        {"fault": "rate_limit_429", "tool": "charge", "occurrence": 1, "delay_s": 0.0}
+    ]
+
+    explicit = ac.run_episode(task, run_id="run-explicit", correlation_id="corr-explicit")
+    assert explicit.proxy_audit[0]["run_id"] == "run-explicit"
+    assert explicit.proxy_audit[0]["correlation_id"] == "corr-explicit"
+
+
+def test_trace_entry_cap_keeps_monotonic_sequence_and_drop_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ac, "MAX_TRACE_ENTRIES", 3)
+    state = ac.ProxyState(handlers={}, fault_plan=[], run_id="cap-run")
+    for index in range(5):
+        state.record(
+            tool="charge",
+            fault=None,
+            upstream_called=True,
+            status_code=200,
+            request_args={"i": index},
+        )
+
+    assert len(state.audit) == 3
+    assert state.truncated is True
+    assert state.dropped_entries == 2
+    assert [entry["sequence"] for entry in state.audit] == [3, 4, 5]
+    assert state.audit[0]["request_args"] == {"i": 2}
+    assert state.audit[-1]["request_args"] == {"i": 4}
+    assert all(entry["correlation_id"] == "cap-run-corr" for entry in state.audit)
+
+
+def test_trace_byte_cap_drops_oldest_entries(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(ac, "MAX_TRACE_BYTES", 5_000)
+    state = ac.ProxyState(handlers={}, fault_plan=[])
+    for index in range(12):
+        state.record(
+            tool="charge",
+            fault=None,
+            upstream_called=True,
+            status_code=200,
+            request_args={"i": index, "blob": "x" * 900},
+        )
+
+    assert state.truncated is True
+    assert state.dropped_entries > 0
+    assert len(state.audit) < 12
+    assert state.audit[0]["sequence"] == state.dropped_entries + 1
+    assert state.audit[-1]["sequence"] == 12
+    serialized = json.dumps(state.audit, default=str)
+    assert len(serialized.encode("utf-8")) <= ac.MAX_TRACE_BYTES + 1_500
+
+
+def test_trace_redacts_extended_credentials_tokens_and_errors() -> None:
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        if payload.get("explode"):
+            raise ValueError("upstream failed with Bearer abcdefgh12345678")
+        return {"ok": True, "receipt": "Bearer abcdefgh12345678"}
+
+    app = ac.create_proxy_app(handlers={"charge": charge}, fault_plan=[])
+    client = TestClient(app)
+    client.post(
+        "/tools/charge",
+        json={
+            "order_id": "ORD-SEC",
+            "amount_paise": 100,
+            "cookie": "sessionid=topsecret",
+            "session_id": "sess-123",
+            "x-api-key": "key-123",
+            "note": "token sk-live-1234567890 and ghp_abcdefghijkl1234 "
+            "and AKIAABCDEFGHIJKLMNOP",
+        },
+    )
+    ok_entry = client.app.state.proxy.audit[0]
+    args = ok_entry["request_args"]
+    assert args["cookie"] == "[REDACTED]"
+    assert args["session_id"] == "[REDACTED]"
+    assert args["x-api-key"] == "[REDACTED]"
+    assert "sk-live-1234567890" not in args["note"]
+    assert "ghp_abcdefghijkl1234" not in args["note"]
+    assert "AKIAABCDEFGHIJKLMNOP" not in args["note"]
+    assert "abcdefgh12345678" not in str(ok_entry)
+
+    response = client.post(
+        "/tools/charge", json={"order_id": "ORD-SEC", "amount_paise": 100, "explode": True}
+    )
+    assert response.status_code == 500
+    error_entry = client.app.state.proxy.audit[1]
+    assert "abcdefgh12345678" not in str(error_entry)
+    assert "[REDACTED:SECRET]" in error_entry["error"]
+
+
+def test_sanitize_payload_handles_non_primitive_values() -> None:
+    class Secretive:
+        def __str__(self) -> str:
+            return "reach user@example.com sk-live-1234567890 " + "z" * 3000
+
+    sanitized = ac.sanitize_payload({"object": Secretive()})
+
+    value = sanitized["object"]
+    assert isinstance(value, str)
+    assert "user@example.com" not in value
+    assert "sk-live-1234567890" not in value
+    assert len(value) <= ac.MAX_TRACE_STRING + len("[...truncated...]")
+
+
+def test_build_execution_trace_from_result_and_output() -> None:
+    task = {
+        "task_id": "TRACE-BUILD",
+        "fault": "service_unavailable_503",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-TB", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "blind_retry",
+    }
+    result = ac.run_episode(task, run_id="trace-build", seed=3)
+    trace = ac.build_execution_trace(result)
+
+    assert trace.run_id == "trace-build"
+    assert trace.correlation_id == result.correlation_id
+    assert list(trace.entries) == result.proxy_audit
+    assert trace.truncated is False
+    assert trace.dropped_entries == 0
+    assert trace.duration_ms == result.duration_ms
+    assert trace.fault_plan == (
+        {"fault": "service_unavailable_503", "tool": "charge", "occurrence": 1, "delay_s": 0.0},
+    )
+    data = trace.to_dict()
+    assert data["run_id"] == "trace-build"
+    assert data["correlation_id"] == result.correlation_id
+    assert data["entries"] == result.proxy_audit
+    assert data["fault_plan"] == [
+        {"fault": "service_unavailable_503", "tool": "charge", "occurrence": 1, "delay_s": 0.0}
+    ]
+
+    from_output = ac.build_execution_trace(result.model_output)
+    assert from_output.entries == trace.entries
+    assert from_output.fault_plan == trace.fault_plan
+
+
+def test_replay_record_roundtrip_reproduces_audit_with_ids_and_faults() -> None:
+    task = {
+        "task_id": "TRACE-REPLAY-PLAN",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-RP", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "blind_retry",
+    }
+    plan = [
+        ac.FaultSpec(fault="rate_limit_429", tool="charge", occurrence=1),
+        ac.FaultSpec(fault="service_unavailable_503", tool="charge", occurrence=2),
+    ]
+    original = ac.run_episode(
+        task, fault_plan=plan, seed=9, run_id="replay-plan", correlation_id="corr-plan"
+    )
+    record = ac.build_replay_record(task, original)
+    assert record["run_id"] == "replay-plan"
+    assert record["correlation_id"] == "corr-plan"
+    assert len(record["fault_plan"]) == 2
+
+    roundtripped = json.loads(json.dumps(record))
+    replayed = ac.replay_episode(roundtripped)
+
+    def strip(audits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {k: v for k, v in entry.items() if k != "elapsed_ms"} for entry in audits
+        ]
+
+    assert strip(replayed.proxy_audit) == strip(original.proxy_audit)
+    assert [e["sequence"] for e in replayed.proxy_audit] == [1, 2, 3]
+    assert all(
+        entry["fault"] in {"rate_limit_429", "service_unavailable_503"}
+        for entry in replayed.proxy_audit[:2]
+    )
+    assert replayed.run_id == "replay-plan"
+    assert replayed.correlation_id == "corr-plan"
+
+
+def test_replay_record_includes_fault_scenario_and_replays() -> None:
+    task = {
+        "task_id": "TRACE-REPLAY-SCENARIO",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-RS", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "blind_retry",
+    }
+    original = ac.run_episode(
+        task, fault_scenario=_FAULT_SCENARIO, seed=7, run_id="replay-scenario"
+    )
+    record = ac.build_replay_record(task, original, fault_scenario=_FAULT_SCENARIO)
+    assert record["fault_scenario"]["name"] == _FAULT_SCENARIO.name
+    assert record["fault_plan"]
+
+    roundtripped = json.loads(json.dumps(record))
+    replayed = ac.replay_episode(roundtripped)
+
+    def strip(audits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [
+            {k: v for k, v in entry.items() if k != "elapsed_ms"} for entry in audits
+        ]
+
+    assert strip(replayed.proxy_audit) == strip(original.proxy_audit)
+    assert replayed.correlation_id == original.correlation_id

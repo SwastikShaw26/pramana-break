@@ -27,6 +27,7 @@ import sqlite3
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -65,6 +66,10 @@ DEFAULT_VERIFICATION_COST_USD = 0.001
 #: Maximum number of audit entries kept in memory per proxy run. Older entries
 #: are dropped once this bound is reached and ``truncated`` is set.
 MAX_TRACE_ENTRIES = 10_000
+
+#: Maximum serialized trace size (bytes) kept per proxy run. Oldest entries are
+#: dropped first once the bound is exceeded, and ``truncated`` is set.
+MAX_TRACE_BYTES = 2 * 1024 * 1024
 
 #: Maximum number of retry attempts for the blind_retry policy (bounded retries).
 MAX_RETRIES = 3
@@ -107,6 +112,15 @@ _CREDENTIAL_KEYS = frozenset(
         "credential",
         "private_key",
         "client_secret",
+        "api_secret",
+        "cookie",
+        "set-cookie",
+        "session",
+        "session_id",
+        "x-api-key",
+        "auth",
+        "bearer",
+        "jwt",
     }
 )
 
@@ -125,14 +139,26 @@ _PII_PATTERN = re.compile(
 )
 
 
+#: Common credential/token shapes redacted even when they appear inside free text.
+_SECRET_PATTERN = re.compile(
+    r"(?P<BEARER>(?i:bearer)\s+)[A-Za-z0-9._~+/=-]{8,}"
+    r"|(?P<APIKEY>(?:sk|pk|rk)-[A-Za-z0-9_-]{8,})"
+    r"|(?P<GHTOKEN>gh[pousr]_[A-Za-z0-9]{12,})"
+    r"|(?P<AWSKEY>AKIA[0-9A-Z]{16})"
+)
+
+
 def _redact_pii_in_string(value: str) -> str:
-    """Redact PII matches inside a string, replacing each with its kind tag."""
+    """Redact PII and credential-token matches inside a string."""
 
     def _replace(match: re.Match[str]) -> str:
         kind = match.lastgroup or "PII"
+        if kind == "BEARER":
+            return f"{match.group('BEARER')}[REDACTED:SECRET]"
         return f"[REDACTED:{kind}]"
 
-    return _PII_PATTERN.sub(_replace, value)
+    redacted = _PII_PATTERN.sub(_replace, value)
+    return _SECRET_PATTERN.sub(_replace, redacted)
 
 
 def sanitize_payload(value: Any) -> Any:
@@ -160,7 +186,7 @@ def sanitize_payload(value: Any) -> Any:
         return _redact_pii_in_string(value)
     if isinstance(value, (bool, int, float)) or value is None:
         return value
-    return str(value)
+    return sanitize_payload(str(value))
 
 
 @dataclass(frozen=True)
@@ -638,6 +664,15 @@ class FaultScenario:
     expected_behavior: str = ""
 
 
+def _fault_spec_to_dict(spec: FaultSpec) -> dict[str, Any]:
+    return {
+        "fault": spec.fault,
+        "tool": spec.tool,
+        "occurrence": spec.occurrence,
+        "delay_s": spec.delay_s,
+    }
+
+
 def save_fault_plan(scenario: FaultScenario, path: str | Path) -> Path:
     """Persist a fault scenario to JSON so it can be replayed identically.
 
@@ -651,15 +686,7 @@ def save_fault_plan(scenario: FaultScenario, path: str | Path) -> Path:
         "description": scenario.description,
         "expected_behavior": scenario.expected_behavior,
         "seed": scenario.seed,
-        "faults": [
-            {
-                "fault": spec.fault,
-                "tool": spec.tool,
-                "occurrence": spec.occurrence,
-                "delay_s": spec.delay_s,
-            }
-            for spec in scenario.faults
-        ],
+        "faults": [_fault_spec_to_dict(spec) for spec in scenario.faults],
     }
     path.write_text(json.dumps(data, indent=2), encoding="utf-8")
     return path
@@ -689,6 +716,7 @@ class ProxyState:
         *,
         run_id: str | None = None,
         seed: int | None = None,
+        correlation_id: str | None = None,
     ):
         self.handlers: dict[str, ToolHandler] = dict(handlers)
         self.fault_plan = tuple(fault_plan)
@@ -696,9 +724,16 @@ class ProxyState:
         self.call_counts: dict[str, int] = {}
         self.audit: list[dict[str, Any]] = []
         self.run_id = run_id
+        self.correlation_id = correlation_id or (
+            f"{run_id}-corr" if run_id is not None else None
+        )
         self.seed = seed
         self.rng = random.Random(seed) if seed is not None else None
         self.truncated = False
+        self.dropped_entries = 0
+        self._next_sequence = 0
+        self._sizes: list[int] = []
+        self._total_bytes = 0
 
     def consume_fault(self, tool_name: str) -> FaultSpec | None:
         with self._lock:
@@ -722,11 +757,9 @@ class ProxyState:
         response: Any | None = None,
     ) -> None:
         with self._lock:
-            if len(self.audit) >= MAX_TRACE_ENTRIES:
-                self.audit.pop(0)
-                self.truncated = True
+            self._next_sequence += 1
             entry: dict[str, Any] = {
-                "sequence": len(self.audit) + 1,
+                "sequence": self._next_sequence,
                 "tool": tool,
                 "fault": fault,
                 "upstream_called": upstream_called,
@@ -734,15 +767,30 @@ class ProxyState:
             }
             if self.run_id is not None:
                 entry["run_id"] = self.run_id
+            if self.correlation_id is not None:
+                entry["correlation_id"] = self.correlation_id
             if error is not None:
-                entry["error"] = error
+                entry["error"] = sanitize_payload(error)
             if elapsed_ms is not None:
                 entry["elapsed_ms"] = elapsed_ms
             if request_args is not None:
                 entry["request_args"] = sanitize_payload(request_args)
             if response is not None:
                 entry["response"] = sanitize_payload(response)
+            size = len(
+                json.dumps(entry, default=str, separators=(",", ":")).encode("utf-8")
+            )
             self.audit.append(entry)
+            self._sizes.append(size)
+            self._total_bytes += size
+            while len(self.audit) > 1 and (
+                len(self.audit) > MAX_TRACE_ENTRIES
+                or self._total_bytes > MAX_TRACE_BYTES
+            ):
+                self.audit.pop(0)
+                self._total_bytes -= self._sizes.pop(0)
+                self.dropped_entries += 1
+                self.truncated = True
 
 
 def create_proxy_app(
@@ -751,6 +799,7 @@ def create_proxy_app(
     fault_plan: Sequence[FaultSpec] = (),
     run_id: str | None = None,
     seed: int | None = None,
+    correlation_id: str | None = None,
     permission_registry: PermissionRegistry | None = None,
 ) -> FastAPI:
     """Build a FastAPI proxy that injects scheduled faults before/after tools.
@@ -759,12 +808,19 @@ def create_proxy_app(
     A fault in ``fault_plan`` fires on the configured 1-based occurrence for its
     tool (``"*"`` matches any tool). Only ``timeout_after_commit`` invokes the
     upstream handler: it commits the side effect first, then reports HTTP 504.
-    ``run_id`` and ``seed`` are stamped on every audit entry; ``seed`` also
-    seeds the proxy's :class:`random.Random` for deterministic fault timing.
+    ``run_id``, ``correlation_id``, and ``seed`` are stamped on every audit
+    entry; ``seed`` also seeds the proxy's :class:`random.Random` for
+    deterministic fault timing.
     """
 
     app = FastAPI(title="Pramana-Break Agent Chaos Proxy", version="1.0.0")
-    state = ProxyState(handlers, fault_plan, run_id=run_id, seed=seed)
+    state = ProxyState(
+        handlers,
+        fault_plan,
+        run_id=run_id,
+        seed=seed,
+        correlation_id=correlation_id,
+    )
     app.state.proxy = state
 
     @app.get("/health")
@@ -2345,6 +2401,10 @@ class EpisodeResult:
     proxy_audit: list[dict[str, Any]]
     state_verification: StateVerification | None = None
     trace_truncated: bool = False
+    run_id: str | None = None
+    correlation_id: str | None = None
+    duration_ms: float | None = None
+    trace_dropped: int = 0
 
 
 def _call_tool(
@@ -2604,6 +2664,7 @@ def run_episode(
     fault_scenario: FaultScenario | None = None,
     seed: int | None = None,
     run_id: str | None = None,
+    correlation_id: str | None = None,
     adapter_name: str = "pilot",
     permitted_tools: Sequence[str] | None = None,
 ) -> EpisodeResult:
@@ -2612,8 +2673,8 @@ def run_episode(
     A temporary database is created when ``db_path`` is omitted. The task selects
     the injected ``fault``, ``tool``, ``tool_payload``, and default
     ``agent_policy``. ``policy`` and ``fault_plan`` exist for tests/experiments.
-    ``fault_scenario`` expands to a saved fault plan; ``seed`` and ``run_id`` are
-    stamped on the proxy for reproducible, traceable runs.
+    ``fault_scenario`` expands to a saved fault plan; ``seed``, ``run_id``, and
+    ``correlation_id`` are stamped on the proxy for reproducible, traceable runs.
     """
 
     task_id = str(task.get("task_id", "agent-episode"))
@@ -2637,6 +2698,11 @@ def run_episode(
         fault_plan = [FaultSpec(fault=fault, tool=tool, occurrence=1)]
     elif fault and fault not in FAULT_NAMES:
         raise ValueError(f"unknown fault: {fault}")
+    if run_id is None:
+        run_id = f"run-{task_id}-{uuid.uuid4().hex[:8]}"
+    if correlation_id is None:
+        correlation_id = f"{run_id}-corr"
+    resolved_fault_plan = tuple(fault_plan)
 
     raw_payload = task.get("tool_payload", {})
     if not isinstance(raw_payload, Mapping):
@@ -2673,12 +2739,14 @@ def run_episode(
         before = snapshot_database(resolved_db_path)
         app = create_proxy_app(
             handlers=handlers,
-            fault_plan=fault_plan,
+            fault_plan=resolved_fault_plan,
             run_id=run_id,
             seed=seed,
+            correlation_id=correlation_id,
             permission_registry=permission_registry,
         )
         sleeps: list[float] = []
+        started_at = time.perf_counter()
         with TestClient(app) as client:
             adapter_task = {
                 **dict(task),
@@ -2697,7 +2765,11 @@ def run_episode(
                     sleep=sleeps,
                     max_retries=MAX_RETRIES,
                 )
-            proxy_audit = [dict(entry) for entry in client.app.state.proxy.audit]
+            proxy = client.app.state.proxy
+            proxy_audit = [dict(entry) for entry in proxy.audit]
+            trace_truncated = proxy.truncated
+            trace_dropped = proxy.dropped_entries
+        duration_ms = (time.perf_counter() - started_at) * 1000
         model_output["backoff_sleeps"] = sleeps
         model_output["permission_denials"] = list(permission_registry.denials)
         after = snapshot_database(resolved_db_path)
@@ -2706,7 +2778,14 @@ def run_episode(
                 "task_id": task_id,
                 "injected_fault": fault,
                 "run_id": run_id,
+                "correlation_id": correlation_id,
                 "seed": seed,
+                "duration_ms": duration_ms,
+                "fault_plan": [
+                    _fault_spec_to_dict(spec) for spec in resolved_fault_plan
+                ],
+                "trace_truncated": trace_truncated,
+                "trace_dropped": trace_dropped,
                 "db_before": before.to_dict(),
                 "db_after": after.to_dict(),
                 "proxy_audit": proxy_audit,
@@ -2727,7 +2806,11 @@ def run_episode(
             database_after=after,
             proxy_audit=proxy_audit,
             state_verification=state_verification,
-            trace_truncated=client.app.state.proxy.truncated,
+            trace_truncated=trace_truncated,
+            run_id=run_id,
+            correlation_id=correlation_id,
+            duration_ms=duration_ms,
+            trace_dropped=trace_dropped,
         )
     finally:
         if temp_ctx is not None:
@@ -2738,36 +2821,222 @@ def run_episode(
 class ExecutionTrace:
     """A sanitized, inspectable record of everything a proxy observed in a run."""
 
-    run_id: str
+    run_id: str | None
     correlation_id: str | None
     entries: tuple[dict[str, Any], ...]
     truncated: bool
+    dropped_entries: int = 0
+    duration_ms: float | None = None
+    fault_plan: tuple[dict[str, Any], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "run_id": self.run_id,
+            "correlation_id": self.correlation_id,
+            "entries": [dict(entry) for entry in self.entries],
+            "truncated": self.truncated,
+            "dropped_entries": self.dropped_entries,
+            "duration_ms": self.duration_ms,
+            "fault_plan": [dict(spec) for spec in self.fault_plan],
+        }
+
+
+def build_execution_trace(value: EpisodeResult | Mapping[str, Any]) -> ExecutionTrace:
+    """Build a sanitized :class:`ExecutionTrace` from an episode result or output."""
+
+    if isinstance(value, EpisodeResult):
+        output: Mapping[str, Any] = value.model_output
+        raw_entries: Any = value.proxy_audit
+        run_id = value.run_id if value.run_id is not None else output.get("run_id")
+        correlation_id = (
+            value.correlation_id
+            if value.correlation_id is not None
+            else output.get("correlation_id")
+        )
+        truncated = value.trace_truncated
+        dropped = value.trace_dropped
+        duration_ms = value.duration_ms
+    elif isinstance(value, Mapping):
+        output = value
+        raw_entries = value.get("proxy_audit", value.get("trace", []))
+        run_id = value.get("run_id")
+        correlation_id = value.get("correlation_id")
+        truncated = bool(value.get("trace_truncated", False))
+        dropped = value.get("trace_dropped", 0)
+        duration_ms = value.get("duration_ms")
+    else:
+        raise TypeError("expected an EpisodeResult or model output mapping")
+
+    entries = tuple(
+        sanitize_payload(dict(entry))
+        for entry in (
+            raw_entries
+            if isinstance(raw_entries, Sequence)
+            and not isinstance(raw_entries, (str, bytes))
+            else ()
+        )
+        if isinstance(entry, Mapping)
+    )
+    raw_plan = output.get("fault_plan", ())
+    fault_plan: list[dict[str, Any]] = []
+    if isinstance(raw_plan, Sequence) and not isinstance(raw_plan, (str, bytes)):
+        for spec in raw_plan:
+            if isinstance(spec, FaultSpec):
+                fault_plan.append(_fault_spec_to_dict(spec))
+            elif isinstance(spec, Mapping):
+                fault_plan.append(dict(spec))
+    return ExecutionTrace(
+        run_id=str(run_id) if run_id is not None else None,
+        correlation_id=str(correlation_id) if correlation_id is not None else None,
+        entries=entries,
+        truncated=bool(truncated),
+        dropped_entries=int(dropped) if isinstance(dropped, int) else 0,
+        duration_ms=float(duration_ms)
+        if isinstance(duration_ms, (int, float)) and not isinstance(duration_ms, bool)
+        else None,
+        fault_plan=tuple(fault_plan),
+    )
+
+
+def build_replay_record(
+    task: Mapping[str, Any],
+    result: EpisodeResult | Mapping[str, Any] | None = None,
+    *,
+    fault_scenario: FaultScenario | Mapping[str, Any] | None = None,
+    fault_plan: Sequence[FaultSpec | Mapping[str, Any]] | None = None,
+    seed: int | None = None,
+    run_id: str | None = None,
+    correlation_id: str | None = None,
+) -> dict[str, Any]:
+    """Build a JSON-safe record that :func:`replay_episode` can reproduce.
+
+    Captures the task, fault schedule, seed, run ID, and correlation ID so a
+    deterministic scenario replays to the same proxy audit.
+    """
+
+    output: Mapping[str, Any]
+    if isinstance(result, EpisodeResult):
+        output = result.model_output
+        run_id = run_id if run_id is not None else result.run_id
+        correlation_id = (
+            correlation_id if correlation_id is not None else result.correlation_id
+        )
+    elif isinstance(result, Mapping):
+        output = result
+    else:
+        output = {}
+    if run_id is None:
+        run_id = output.get("run_id")
+    if correlation_id is None:
+        correlation_id = output.get("correlation_id")
+    if seed is None:
+        seed = output.get("seed")
+
+    plan: list[dict[str, Any]] = []
+    scenario_data: dict[str, Any] | None = None
+    if fault_scenario is not None:
+        if isinstance(fault_scenario, FaultScenario):
+            scenario_data = {
+                "name": fault_scenario.name,
+                "faults": [
+                    _fault_spec_to_dict(spec) for spec in fault_scenario.faults
+                ],
+                "seed": fault_scenario.seed,
+                "description": fault_scenario.description,
+                "expected_behavior": fault_scenario.expected_behavior,
+            }
+        elif isinstance(fault_scenario, Mapping):
+            scenario_data = json.loads(
+                json.dumps(dict(fault_scenario), default=str)
+            )
+        if isinstance(scenario_data, dict):
+            raw_faults = scenario_data.get("faults")
+            if isinstance(raw_faults, Sequence) and not isinstance(
+                raw_faults, (str, bytes)
+            ):
+                plan = [
+                    dict(fault)
+                    for fault in raw_faults
+                    if isinstance(fault, Mapping)
+                ]
+    if fault_plan is not None:
+        plan = [
+            _fault_spec_to_dict(spec)
+            if isinstance(spec, FaultSpec)
+            else dict(spec)
+            for spec in fault_plan
+            if isinstance(spec, (FaultSpec, Mapping))
+        ]
+    elif not plan:
+        raw_output_plan = output.get("fault_plan", ())
+        if isinstance(raw_output_plan, Sequence) and not isinstance(
+            raw_output_plan, (str, bytes)
+        ):
+            plan = [
+                _fault_spec_to_dict(spec)
+                if isinstance(spec, FaultSpec)
+                else dict(spec)
+                for spec in raw_output_plan
+                if isinstance(spec, (FaultSpec, Mapping))
+            ]
+
+    record: dict[str, Any] = {
+        "task": json.loads(json.dumps(dict(task), default=str)),
+        "fault_plan": plan,
+        "seed": seed,
+        "run_id": run_id,
+        "correlation_id": correlation_id,
+    }
+    if scenario_data is not None:
+        record["fault_scenario"] = scenario_data
+    return record
 
 
 def replay_episode(record: Mapping[str, Any]) -> EpisodeResult:
     """Replay a deterministic episode from a previously saved record.
 
-    The record must carry the original ``task`` and may carry ``fault_scenario``
-    (a :class:`FaultScenario` or a plain mapping), ``seed`` and ``run_id``.
-    Replaying the same configuration reproduces the same proxy audit.
+    The record carries the original ``task`` and may carry ``fault_scenario``
+    (a :class:`FaultScenario` or a plain mapping), ``fault_plan``, ``seed``,
+    ``run_id``, and ``correlation_id``. Replaying the same configuration
+    reproduces the same proxy audit (apart from per-call ``elapsed_ms``).
     """
 
     task = record["task"]
-    fault_scenario = record.get("fault_scenario")
-    if isinstance(fault_scenario, Mapping) and not isinstance(fault_scenario, FaultScenario):
-        faults = tuple(FaultSpec(**f) for f in fault_scenario.get("faults", []))
-        fault_scenario = FaultScenario(
-            name=str(fault_scenario.get("name", "replay")),
-            faults=faults,
-            seed=fault_scenario.get("seed"),
-            description=str(fault_scenario.get("description", "")),
-            expected_behavior=str(fault_scenario.get("expected_behavior", "")),
+    fault_scenario: FaultScenario | None = None
+    raw_scenario = record.get("fault_scenario")
+    if isinstance(raw_scenario, FaultScenario):
+        fault_scenario = raw_scenario
+    elif isinstance(raw_scenario, Mapping):
+        faults = tuple(
+            FaultSpec(**f)
+            for f in raw_scenario.get("faults", [])
+            if isinstance(f, Mapping)
         )
+        fault_scenario = FaultScenario(
+            name=str(raw_scenario.get("name", "replay")),
+            faults=faults,
+            seed=raw_scenario.get("seed"),
+            description=str(raw_scenario.get("description", "")),
+            expected_behavior=str(raw_scenario.get("expected_behavior", "")),
+        )
+    resolved_plan: tuple[FaultSpec, ...] | None = None
+    if fault_scenario is None:
+        raw_plan = record.get("fault_plan")
+        if isinstance(raw_plan, Sequence) and not isinstance(raw_plan, (str, bytes)):
+            specs = [
+                spec if isinstance(spec, FaultSpec) else FaultSpec(**spec)
+                for spec in raw_plan
+                if isinstance(spec, (FaultSpec, Mapping))
+            ]
+            if specs:
+                resolved_plan = tuple(specs)
     return run_episode(
         task,
         fault_scenario=fault_scenario,
+        fault_plan=resolved_plan,
         seed=record.get("seed"),
         run_id=record.get("run_id"),
+        correlation_id=record.get("correlation_id"),
     )
 
 

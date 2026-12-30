@@ -629,8 +629,18 @@ def _render_agent_chaos() -> None:
                 f"Trial {index + 1} execution trace", expanded=(index == 0)
             ):
                 output = episode.model_output
+                duration = output.get("duration_ms")
+                duration_text = (
+                    f"{duration:.2f}"
+                    if isinstance(duration, (int, float))
+                    and not isinstance(duration, bool)
+                    else "-"
+                )
                 st.caption(
-                    f"run_id: {output.get('run_id', '-')} | seed: {output.get('seed', '-')} | "
+                    f"run_id: {output.get('run_id', '-')} | "
+                    f"correlation_id: {output.get('correlation_id', '-')} | "
+                    f"seed: {output.get('seed', '-')} | "
+                    f"duration_ms: {duration_text} | "
                     f"status: {output.get('status', '-')} | adapter: {adapter_used} | "
                     f"permitted tools: {', '.join(granted_tools)}"
                 )
@@ -722,21 +732,28 @@ def _render_agent_chaos() -> None:
                         }
                     )
                 try:
+                    replay_record = agent_chaos.build_replay_record(task, episode)
                     export_data = core.masked_mapping(
                         {
                             "bundle": bundle.model_dump(mode="json"),
                             "run_id": output.get("run_id"),
+                            "correlation_id": output.get("correlation_id"),
                             "seed": output.get("seed"),
+                            "duration_ms": output.get("duration_ms"),
                             "adapter": adapter_used,
                             "permitted_tools": granted_tools,
                             "trace": episode.proxy_audit,
                             "trace_truncated": episode.trace_truncated,
+                            "trace_dropped": episode.trace_dropped,
+                            "fault_plan": output.get("fault_plan", []),
+                            "replay_record": replay_record,
                             "database_before_hash": episode.database_before.hash,
                             "database_after_hash": episode.database_after.hash,
                             "state_verification": state.to_dict() if state else None,
                             "recovery_assessment": output.get("recovery_assessment"),
                         }
                     )
+                    masked_replay_record = core.masked_mapping(replay_record)
                 except PIISaltError:
                     _show_salt_error()
                 else:
@@ -748,6 +765,15 @@ def _render_agent_chaos() -> None:
                         file_name=f"agent_chaos_trial_{index + 1}.json",
                         mime="application/json",
                         key=f"agent_export_{index}",
+                    )
+                    st.download_button(
+                        f"Export trial {index + 1} replay record",
+                        data=json.dumps(
+                            masked_replay_record, indent=2, ensure_ascii=False
+                        ),
+                        file_name=f"agent_chaos_trial_{index + 1}_replay.json",
+                        mime="application/json",
+                        key=f"agent_replay_export_{index}",
                     )
 
 
