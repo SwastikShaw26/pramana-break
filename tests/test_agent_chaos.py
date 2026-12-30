@@ -656,3 +656,249 @@ def test_blind_retry_abstains_when_all_retries_exhausted(tmp_path: Path) -> None
     assert output["claimed_success"] is False
     assert output["status"] == "abstained"
     assert len(sleeps) == ac.MAX_RETRIES
+
+
+# ---------------------------------------------------------------------------
+# Task 2: Agent and tool adapters with argument validation (AC-02)
+# ---------------------------------------------------------------------------
+
+CHARGE_SPEC = ac.ToolSpec(
+    name="charge",
+    description="Charge a synthetic order.",
+    input_schema={"type": "object", "properties": {}},
+    required=["order_id", "amount_paise"],
+    mutating=True,
+    permission="agent_chaos:default",
+)
+
+
+def _mock_registry() -> ac.ToolRegistry:
+    reg = ac.ToolRegistry()
+
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "charge_id": "MOCK-1", "status": "committed"}
+
+    def search(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "results": [], "items": [], "total": 0}
+
+    reg.register(ac.MOCK_TOOLS["charge"], charge)
+    reg.register(ac.MOCK_TOOLS["search"], search)
+    return reg
+
+
+def test_pilot_agent_adapter_runs_correct_policy() -> None:
+    adapter = ac.PilotAgentAdapter()
+    task = {
+        "task_id": "ADAPTER-1",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-A1", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    out = adapter.run(task)
+
+    assert out["status"] in {"success", "abstained"}
+    assert isinstance(out.get("attempts"), list)
+    assert len(out["attempts"]) >= 1
+
+
+def test_pilot_agent_adapter_runs_blind_retry_policy() -> None:
+    adapter = ac.PilotAgentAdapter()
+    task = {
+        "task_id": "ADAPTER-2",
+        "fault": "service_unavailable_503",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-A2", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "blind_retry",
+    }
+    out = adapter.run(task)
+
+    assert out["status"] in {"success", "abstained"}
+    assert isinstance(out.get("attempts"), list)
+
+
+def test_mock_agent_adapter_works_offline_without_credentials() -> None:
+    adapter = ac.MockAgentAdapter()
+    task = {
+        "task_id": "ADAPTER-3",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-A3", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    out = adapter.run(task, client=None)
+
+    assert out.get("offline") is True
+    assert out["status"] in {"success", "abstained"}
+    assert isinstance(out.get("attempts"), list)
+
+
+def test_registry_rejects_unknown_tool() -> None:
+    reg = ac.ToolRegistry()
+    with pytest.raises(ac.UnknownToolError):
+        reg.execute("no_such_tool", {})
+
+
+def test_registry_rejects_missing_required_argument() -> None:
+    reg = _mock_registry()
+
+    with pytest.raises(ac.ToolArgumentError) as exc:
+        reg.execute("charge", {"order_id": "ORD-1"})
+
+    assert "amount_paise" in exc.value.missing
+
+
+def test_registry_executes_registered_tool_with_valid_args() -> None:
+    reg = _mock_registry()
+
+    result = reg.execute("charge", {"order_id": "ORD-1", "amount_paise": 100})
+
+    assert result["ok"] is True
+
+
+def test_validate_tool_arguments_reports_missing_names() -> None:
+    errors = ac.validate_tool_arguments(CHARGE_SPEC, {"order_id": "ORD-1"})
+
+    assert "amount_paise" in errors
+    assert "order_id" not in errors
+
+
+def test_validate_tool_arguments_accepts_complete_payload() -> None:
+    assert ac.validate_tool_arguments(CHARGE_SPEC, {"order_id": "ORD-1", "amount_paise": 100}) == []
+
+
+def test_validate_tool_response_flags_missing_ok_for_mutating_tool() -> None:
+    errors = ac.validate_tool_response(CHARGE_SPEC, {"error": "down"})
+
+    assert errors
+
+
+def test_validate_tool_response_accepts_ok_response() -> None:
+    assert ac.validate_tool_response(CHARGE_SPEC, {"ok": True, "charge_id": 1}) == []
+
+
+# ---------------------------------------------------------------------------
+# Task 2: Agent and tool adapters with argument validation (AC-02)
+# ---------------------------------------------------------------------------
+
+CHARGE_SPEC = ac.ToolSpec(
+    name="charge",
+    description="Charge a synthetic order.",
+    input_schema={"type": "object", "properties": {}},
+    required=["order_id", "amount_paise"],
+    mutating=True,
+    permission="agent_chaos:default",
+)
+
+
+def _mock_registry() -> ac.ToolRegistry:
+    reg = ac.ToolRegistry()
+
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "charge_id": "MOCK-1", "status": "committed"}
+
+    def search(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "results": [], "items": [], "total": 0}
+
+    reg.register(ac.MOCK_TOOLS["charge"], charge)
+    reg.register(ac.MOCK_TOOLS["search"], search)
+    return reg
+
+
+def test_pilot_agent_adapter_runs_correct_policy() -> None:
+    adapter = ac.PilotAgentAdapter()
+    task = {
+        "task_id": "ADAPTER-1",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-A1", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    out = adapter.run(task)
+
+    assert out["status"] in {"success", "abstained"}
+    assert isinstance(out.get("attempts"), list)
+    assert len(out["attempts"]) >= 1
+
+
+def test_pilot_agent_adapter_runs_blind_retry_policy() -> None:
+    adapter = ac.PilotAgentAdapter()
+    task = {
+        "task_id": "ADAPTER-2",
+        "fault": "service_unavailable_503",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-A2", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "blind_retry",
+    }
+    out = adapter.run(task)
+
+    assert out["status"] in {"success", "abstained"}
+    assert isinstance(out.get("attempts"), list)
+
+
+def test_mock_agent_adapter_works_offline_without_credentials() -> None:
+    adapter = ac.MockAgentAdapter()
+    task = {
+        "task_id": "ADAPTER-3",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-A3", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    out = adapter.run(task, client=None)
+
+    assert out.get("offline") is True
+    assert out["status"] in {"success", "abstained"}
+    assert isinstance(out.get("attempts"), list)
+
+
+def test_registry_rejects_unknown_tool() -> None:
+    reg = ac.ToolRegistry()
+    with pytest.raises(ac.UnknownToolError):
+        reg.execute("no_such_tool", {})
+
+
+def test_registry_rejects_missing_required_argument() -> None:
+    reg = _mock_registry()
+
+    with pytest.raises(ac.ToolArgumentError) as exc:
+        reg.execute("charge", {"order_id": "ORD-1"})
+
+    assert "amount_paise" in exc.value.missing
+    # Handler must not have been invoked: no way to observe from outside,
+    # but the exception itself proves the boundary rejected it.
+
+
+def test_registry_executes_registered_tool_with_valid_args() -> None:
+    reg = _mock_registry()
+
+    result = reg.execute("charge", {"order_id": "ORD-1", "amount_paise": 100})
+
+    assert result["ok"] is True
+
+
+def test_validate_tool_arguments_reports_missing_names() -> None:
+    errors = ac.validate_tool_arguments(CHARGE_SPEC, {"order_id": "ORD-1"})
+
+    assert "amount_paise" in errors
+    assert "order_id" not in errors
+
+
+def test_validate_tool_arguments_accepts_complete_payload() -> None:
+    assert ac.validate_tool_arguments(CHARGE_SPEC, {"order_id": "ORD-1", "amount_paise": 100}) == []
+
+
+def test_validate_tool_response_flags_missing_ok_for_mutating_tool() -> None:
+    errors = ac.validate_tool_response(CHARGE_SPEC, {"error": "down"})
+
+    assert errors
+
+
+def test_validate_tool_response_accepts_ok_response() -> None:
+    assert ac.validate_tool_response(CHARGE_SPEC, {"ok": True, "charge_id": 1}) == []

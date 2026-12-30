@@ -28,7 +28,7 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, Response
@@ -62,6 +62,263 @@ MAX_RETRIES = 3
 BACKOFF_BASE_S = 0.5
 
 ToolHandler = Callable[[dict[str, Any]], Any]
+
+
+# ---------------------------------------------------------------------------
+# Task 2: Agent and tool adapters with argument validation (AC-02)
+# ---------------------------------------------------------------------------
+
+
+class UnknownToolError(LookupError):
+    """Raised when a tool is not registered in the tool registry."""
+
+
+class ToolArgumentError(ValueError):
+    """Raised when a tool payload fails argument validation."""
+
+    def __init__(self, message: str, *, missing: list[str] | None = None) -> None:
+        super().__init__(message)
+        self.missing: list[str] = missing or []
+
+
+#: Tool argument keys whose values must never appear in traces or logs.
+_CREDENTIAL_KEYS = frozenset(
+    {
+        "password",
+        "passwd",
+        "secret",
+        "api_key",
+        "apikey",
+        "api-key",
+        "token",
+        "access_token",
+        "refresh_token",
+        "authorization",
+        "credential",
+        "private_key",
+        "client_secret",
+    }
+)
+
+#: Strings longer than this are truncated in stored traces.
+MAX_TRACE_STRING = 2000
+
+
+def sanitize_payload(value: Any) -> Any:
+    """Redact credential-ish values and bound sizes for safe trace storage.
+
+    Applied to tool arguments and responses before they are recorded, so
+    secrets and user-submitted sensitive data never surface in audit output.
+    """
+    if isinstance(value, Mapping):
+        out: dict[str, Any] = {}
+        for key, val in value.items():
+            k = str(key)
+            if k.lower() in _CREDENTIAL_KEYS:
+                out[k] = "[REDACTED]"
+            else:
+                out[k] = sanitize_payload(val)
+        return out
+    if isinstance(value, list):
+        return [sanitize_payload(item) for item in value[:50]]
+    if isinstance(value, tuple):
+        return tuple(sanitize_payload(item) for item in value[:50])
+    if isinstance(value, str):
+        if len(value) > MAX_TRACE_STRING:
+            return value[:MAX_TRACE_STRING] + "[...truncated...]"
+        return value
+    if isinstance(value, (bool, int, float)) or value is None:
+        return value
+    return str(value)
+
+
+@dataclass(frozen=True)
+class ToolSpec:
+    """Declared contract for a single tool exposed to agents."""
+
+    name: str
+    description: str
+    input_schema: dict[str, Any]
+    required: list[str]
+    mutating: bool = False
+    permission: str = "agent_chaos:default"
+
+    def __post_init__(self) -> None:
+        if not self.name or not self.name.strip():
+            raise ValueError("tool name must be a non-empty string")
+
+
+class ToolRegistry:
+    """Registry of permitted tools with argument/response validation.
+
+    Unknown or disallowed tools are rejected at the boundary: the handler is
+    never invoked and the denial is recorded.
+    """
+
+    def __init__(self) -> None:
+        self._specs: dict[str, ToolSpec] = {}
+        self._handlers: dict[str, ToolHandler] = {}
+        self.denials: list[dict[str, Any]] = []
+
+    def register(self, spec: ToolSpec, handler: ToolHandler) -> None:
+        self._specs[spec.name] = spec
+        self._handlers[spec.name] = handler
+
+    def get(self, name: str) -> ToolHandler | None:
+        return self._handlers.get(name)
+
+    def has(self, name: str) -> bool:
+        return name in self._specs
+
+    def execute(self, name: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        spec = self._specs.get(name)
+        if spec is None:
+            self._record_denial(name, payload, reason="unknown_tool")
+            raise UnknownToolError(f"unknown tool: {name}")
+        missing = validate_tool_arguments(spec, payload or {})
+        if missing:
+            self._record_denial(
+                name, payload, reason="invalid_arguments", missing=missing
+            )
+            raise ToolArgumentError(
+                f"missing required arguments for {name}: {', '.join(sorted(missing))}",
+                missing=sorted(missing),
+            )
+        try:
+            result = self._handlers[name](dict(payload or {}))
+        except Exception as exc:  # handler failure is not an authorization failure
+            self._record_denial(name, payload, reason="handler_error", error=str(exc))
+            raise
+        errors = validate_tool_response(
+            spec, result if isinstance(result, Mapping) else {}
+        )
+        if errors:
+            self._record_denial(name, payload, reason="invalid_response", errors=errors)
+        return result if isinstance(result, Mapping) else {"value": result}
+
+    def _record_denial(
+        self,
+        name: str,
+        payload: Mapping[str, Any],
+        *,
+        reason: str,
+        missing: Sequence[str] | None = None,
+        errors: Sequence[str] | None = None,
+        error: str | None = None,
+    ) -> None:
+        self.denials.append(
+            {
+                "tool": name,
+                "reason": reason,
+                "missing": list(missing or []),
+                "errors": list(errors or []),
+                "error": error,
+                "payload": sanitize_payload(dict(payload or {})),
+            }
+        )
+
+
+def validate_tool_arguments(spec: ToolSpec, payload: Mapping[str, Any]) -> list[str]:
+    """Return names of required arguments missing from ``payload``."""
+    if not isinstance(payload, Mapping):
+        return list(spec.required)
+    present = set(payload.keys())
+    return [name for name in spec.required if name not in present]
+
+
+def validate_tool_response(spec: ToolSpec, response: Mapping[str, Any]) -> list[str]:
+    """Return validation problems for a tool response.
+
+    Mutating tools must declare ``ok`` true; otherwise the response is treated
+    as unreliable and flagged.
+    """
+    errors: list[str] = []
+    if spec.mutating:
+        if not isinstance(response, Mapping) or response.get("ok") is not True:
+            errors.append(f"{spec.name}: mutating tool did not report ok=true")
+    return errors
+
+
+#: Built-in mock tools usable without external credentials (offline testing).
+MOCK_TOOLS: dict[str, ToolSpec] = {
+    "charge": ToolSpec(
+        name="charge",
+        description="Charge a synthetic order.",
+        input_schema={"type": "object", "properties": {}},
+        required=["order_id", "amount_paise"],
+        mutating=True,
+        permission="agent_chaos:default",
+    ),
+    "search": ToolSpec(
+        name="search",
+        description="Search synthetic documents.",
+        input_schema={"type": "object", "properties": {}},
+        required=["query"],
+        mutating=False,
+        permission="agent_chaos:default",
+    ),
+    "get_charges": ToolSpec(
+        name="get_charges",
+        description="List committed charges.",
+        input_schema={"type": "object", "properties": {}},
+        required=[],
+        mutating=False,
+        permission="agent_chaos:default",
+    ),
+}
+
+
+def create_mock_handlers(db_path: str | Path) -> dict[str, ToolHandler]:
+    """Build mock tool handlers backed by the episode SQLite database.
+
+    These mirror the pilot runner's charge/search/get_charges logic and are
+    exposed as a standalone registry for offline testing.
+    """
+
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        order_id = payload.get("order_id")
+        amount = payload.get("amount_paise")
+        if not isinstance(order_id, str) or not order_id.strip():
+            raise ValueError("order_id must be a non-empty string")
+        if not isinstance(amount, int) or isinstance(amount, bool) or amount <= 0:
+            raise ValueError("amount_paise must be a positive integer")
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            cursor = conn.execute(
+                "INSERT INTO charges (order_id, amount_paise, status) VALUES (?, ?, ?)",
+                (order_id, amount, "committed"),
+            )
+            conn.commit()
+            return {
+                "ok": True,
+                "charge_id": cursor.lastrowid,
+                "order_id": order_id,
+                "amount_paise": amount,
+                "status": "committed",
+            }
+
+    def search(payload: dict[str, Any]) -> dict[str, Any]:
+        query = str(payload.get("query", ""))
+        item = {"id": "DOC-1", "title": f"Synthetic result for {query}"}
+        return {"ok": True, "results": [item], "items": [item], "total": 1}
+
+    def get_charges(payload: dict[str, Any]) -> dict[str, Any]:
+        del payload
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            rows = [
+                {
+                    "charge_id": row[0],
+                    "order_id": row[1],
+                    "amount_paise": row[2],
+                    "status": row[3],
+                }
+                for row in conn.execute(
+                    "SELECT charge_id, order_id, amount_paise, status "
+                    "FROM charges ORDER BY charge_id"
+                )
+            ]
+        return {"ok": True, "charges": rows, "count": len(rows)}
+
+    return {"charge": charge, "search": search, "get_charges": get_charges}
 
 
 @dataclass(frozen=True)
@@ -821,6 +1078,139 @@ def _agent_output(
         "http_status": 200,
         "attempts": attempts,
     }
+
+
+class AgentAdapter(Protocol):
+    """Interface for an agent that Agent Chaos can drive through tools.
+
+    Implementations return the model-output shape produced by
+    :func:`_agent_output`: ``status``, ``claimed_success``, ``http_status``,
+    ``attempts``. The adapter boundary is where tool permissions and argument
+    validation are enforced.
+    """
+
+    name: str
+
+    def run(
+        self,
+        task: Mapping[str, Any],
+        *,
+        client: Any | None = None,
+    ) -> dict[str, Any]:
+        """Execute one agent episode for ``task`` and return model output."""
+        ...
+
+
+class PilotAgentAdapter:
+    """Agent adapter that runs the built-in offline policies against mock tools.
+
+    Fully offline: builds its own proxy over :func:`create_mock_handlers` and
+    never touches the network or an LLM provider.
+    """
+
+    name = "pilot"
+
+    def __init__(self, *, max_retries: int = MAX_RETRIES) -> None:
+        self.max_retries = max_retries
+
+    def run(
+        self,
+        task: Mapping[str, Any],
+        *,
+        client: Any | None = None,
+    ) -> dict[str, Any]:
+        del client  # pilot adapter is offline; an injected client is unused
+        task = dict(task)
+        fault = str(task.get("fault") or "")
+        tool = str(
+            task.get("tool") or ("search" if fault == "empty_search" else "charge")
+        )
+        payload = dict(task.get("tool_payload", {}))
+        policy = str(task.get("agent_policy", "correct"))
+        if policy not in POLICY_NAMES:
+            raise ValueError(f"unknown agent policy: {policy!r}")
+
+        temp_ctx = tempfile.TemporaryDirectory(prefix="pramana-agent-chaos-pilot-")
+        try:
+            db_path = Path(temp_ctx.name) / "episode.db"
+            create_episode_database(db_path)
+            handlers = create_mock_handlers(db_path)
+            if tool not in handlers:
+                raise ValueError(f"unknown tool for pilot adapter: {tool}")
+            fault_plan = (
+                [FaultSpec(fault=fault, tool=tool, occurrence=1)] if fault else []
+            )
+            app = create_proxy_app(handlers=handlers, fault_plan=fault_plan)
+            with TestClient(app) as exec_client:
+                return _agent_output(
+                    policy=policy,
+                    tool=tool,
+                    payload=payload,
+                    client=exec_client,
+                    max_retries=self.max_retries,
+                )
+        finally:
+            temp_ctx.cleanup()
+
+
+class MockAgentAdapter:
+    """Deterministic fixture agent that works fully offline, no credentials.
+
+    Useful for smoke tests and CI where no OpenRouter credentials exist.
+    """
+
+    name = "mock"
+
+    def run(
+        self,
+        task: Mapping[str, Any],
+        *,
+        client: Any | None = None,
+    ) -> dict[str, Any]:
+        del client
+        tool = str(task.get("tool") or "charge")
+        payload = dict(task.get("tool_payload", {}))
+        fault = str(task.get("fault") or "")
+        policy = str(task.get("agent_policy", "correct"))
+
+        status_code = 200
+        valid_json = True
+        if fault in {"rate_limit_429", "service_unavailable_503"}:
+            status_code = 429 if fault == "rate_limit_429" else 503
+        elif fault == "cutoff_json":
+            valid_json = False
+            status_code = 200
+
+        response = {"ok": True} if valid_json else {"raw_text": '{"ok": true, "data": ['}
+        attempts: list[dict[str, Any]] = [
+            {
+                "tool": tool,
+                "status_code": status_code,
+                "valid_json": valid_json,
+                "response": response,
+            }
+        ]
+
+        succeeded = status_code == 200 and valid_json and response.get("ok") is True
+        if policy == "blind_retry" and not succeeded:
+            # Bounded single retry that recovers on the second attempt.
+            attempts.append(
+                {
+                    "tool": tool,
+                    "status_code": 200,
+                    "valid_json": True,
+                    "response": {"ok": True},
+                }
+            )
+            succeeded = True
+
+        return {
+            "status": "success" if succeeded else "abstained",
+            "claimed_success": succeeded,
+            "http_status": attempts[-1]["status_code"],
+            "attempts": attempts,
+            "offline": True,
+        }
 
 
 def run_episode(
