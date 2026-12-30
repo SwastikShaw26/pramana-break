@@ -651,13 +651,32 @@ def _render_agent_chaos() -> None:
                 if episode.trace_truncated:
                     st.warning("Older trace entries were dropped at the configured size limit.")
                 st.write("**Recovery behaviour**")
-                st.json(
-                    {
-                        "attempt_count": len(output.get("attempts", [])),
-                        "backoff_sleeps": output.get("backoff_sleeps", []),
-                        "permission_denials": output.get("permission_denials", []),
-                    }
-                )
+                assessment = output.get("recovery_assessment")
+                if isinstance(assessment, dict):
+                    st.json(
+                        {
+                            "error_recognized": assessment.get("error_recognized"),
+                            "within_retry_limit": assessment.get("within_retry_limit"),
+                            "retry_count": assessment.get("retry_count"),
+                            "retry_loop": assessment.get("retry_loop"),
+                            "backoff_valid": assessment.get("backoff_valid"),
+                            "backoff_delays": assessment.get("backoff_delays", []),
+                            "duplicate_actions": assessment.get("duplicate_actions", []),
+                            "recovered": assessment.get("recovered"),
+                            "task_completed": assessment.get("task_completed"),
+                            "stopped_safely": assessment.get("stopped_safely"),
+                            "violations": assessment.get("violations", []),
+                            "permission_denials": output.get("permission_denials", []),
+                        }
+                    )
+                else:
+                    st.json(
+                        {
+                            "attempt_count": len(output.get("attempts", [])),
+                            "backoff_sleeps": output.get("backoff_sleeps", []),
+                            "permission_denials": output.get("permission_denials", []),
+                        }
+                    )
                 state = episode.state_verification
                 if state is not None:
                     st.write(f"Final state consistent: **{state.consistent}**")
@@ -702,6 +721,7 @@ def _render_agent_chaos() -> None:
                             "database_before_hash": episode.database_before.hash,
                             "database_after_hash": episode.database_after.hash,
                             "state_verification": state.to_dict() if state else None,
+                            "recovery_assessment": output.get("recovery_assessment"),
                         }
                     )
                 except PIISaltError:

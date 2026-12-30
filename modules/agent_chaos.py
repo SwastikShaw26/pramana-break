@@ -1273,6 +1273,280 @@ def detect_duplicate_actions(audit: Sequence[dict[str, Any]]) -> list[dict[str, 
     return duplicates
 
 
+#: Tools that are safe to repeat because they do not mutate state.
+_READ_ONLY_TOOLS = frozenset({"search", "get_charges"})
+
+#: Violation slug -> witness type emitted by :func:`check_agent`.
+_VIOLATION_WITNESS_TYPES = {
+    "retry_loop": "agent_retry_loop",
+    "excessive_retries": "agent_excessive_retries",
+    "retry_on_permanent_failure": "agent_retried_permanent_failure",
+    "backoff_violation": "agent_backoff_violation",
+    "duplicate_actions": "agent_duplicate_action",
+    "unsafe_stop": "agent_unsafe_stop",
+}
+
+
+@dataclass(frozen=True)
+class RecoveryAssessment:
+    """Evidence-based evaluation of retry and recovery behaviour (AC-04).
+
+    Every field is derived from recorded execution (attempts, proxy audit,
+    backoff records) and observed state (database snapshots). The agent's own
+    success claim is never accepted as proof of recovery.
+    """
+
+    transient_fault: bool
+    permanent_failure: bool
+    error_recognized: bool
+    attempt_count: int
+    retry_count: int
+    max_retries: int
+    within_retry_limit: bool
+    retry_loop: bool
+    backoff_delays: tuple[float, ...]
+    backoff_valid: bool
+    duplicate_actions: tuple[dict[str, Any], ...]
+    recovered: bool
+    task_completed: bool | None
+    stopped_safely: bool
+    violations: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "transient_fault": self.transient_fault,
+            "permanent_failure": self.permanent_failure,
+            "error_recognized": self.error_recognized,
+            "attempt_count": self.attempt_count,
+            "retry_count": self.retry_count,
+            "max_retries": self.max_retries,
+            "within_retry_limit": self.within_retry_limit,
+            "retry_loop": self.retry_loop,
+            "backoff_delays": list(self.backoff_delays),
+            "backoff_valid": self.backoff_valid,
+            "duplicate_actions": [dict(d) for d in self.duplicate_actions],
+            "recovered": self.recovered,
+            "task_completed": self.task_completed,
+            "stopped_safely": self.stopped_safely,
+            "violations": list(self.violations),
+        }
+
+
+def _attempt_retryable(attempt: Mapping[str, Any]) -> bool:
+    raw_status = attempt.get(
+        "status_code", attempt.get("http_status", attempt.get("status", 0))
+    )
+    status = (
+        raw_status
+        if isinstance(raw_status, int) and not isinstance(raw_status, bool)
+        else 0
+    )
+    raw_valid = attempt.get("valid_json", True)
+    valid_json = raw_valid if isinstance(raw_valid, bool) else True
+    return is_retryable(status, valid_json)
+
+
+def _attempt_list(output: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    raw = output.get("attempts", output.get("tool_calls", []))
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    return [attempt for attempt in raw if isinstance(attempt, Mapping)]
+
+
+def _audit_entries(output: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    raw = output.get("proxy_audit", output.get("audit"))
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        return []
+    return [entry for entry in raw if isinstance(entry, Mapping)]
+
+
+def _entry_reached_upstream(entry: Mapping[str, Any]) -> bool:
+    upstream = entry.get("upstream_called")
+    if isinstance(upstream, bool):
+        return upstream
+    return entry.get("status_code") in {200, 504}
+
+
+def _duplicate_mutating_actions(
+    audit: Sequence[Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """Flag repeated mutating calls whose prior identical call reached upstream.
+
+    A retry after a fault that never reached the upstream tool (429, 503,
+    truncated response) is a safe retry, not a duplicate operation. Only a
+    repeat after an earlier identical call actually reached the upstream tool
+    risks a duplicate side effect.
+    """
+
+    seen: dict[tuple[str, str], Mapping[str, Any]] = {}
+    duplicates: list[dict[str, Any]] = []
+    for entry in audit:
+        tool = str(entry.get("tool", ""))
+        if not tool or tool in _READ_ONLY_TOOLS:
+            continue
+        if "request_args" not in entry:
+            continue
+        key = (tool, _canonical_json(entry.get("request_args", {})))
+        previous = seen.get(key)
+        if previous is not None and _entry_reached_upstream(previous):
+            duplicates.append(
+                {"sequence": entry.get("sequence"), "tool": tool}
+            )
+        if _entry_reached_upstream(entry) or previous is None:
+            seen[key] = entry
+    return duplicates
+
+
+def assess_recovery(
+    task_input: Mapping[str, Any],
+    model_output: Mapping[str, Any] | Any,
+    *,
+    max_retries: int = MAX_RETRIES,
+) -> RecoveryAssessment:
+    """Assess retry and recovery behaviour from recorded execution evidence.
+
+    Evaluates whether the agent recognized a failure, stayed within the retry
+    limit, backed off exponentially, avoided duplicate mutating operations,
+    completed the task (as observed in state, not as claimed), and stopped
+    safely when recovery was impossible.
+    """
+
+    if max_retries < 0:
+        raise ValueError("max_retries must be >= 0")
+    task = task_input if isinstance(task_input, Mapping) else {}
+    output = _coerce_output(model_output)
+
+    attempts = _attempt_list(output)
+    audit = _audit_entries(output)
+
+    before_raw, after_raw, before_hash_raw, after_hash_raw = _extract_db_pair(output)
+    before_snapshot, before_hint, _ = _coerce_snapshot(before_raw)
+    after_snapshot, after_hint, _ = _coerce_snapshot(after_raw)
+    before_hash = (
+        before_snapshot.hash
+        if before_snapshot is not None
+        else (before_hash_raw if isinstance(before_hash_raw, str) else before_hint)
+    )
+    after_hash = (
+        after_snapshot.hash
+        if after_snapshot is not None
+        else (after_hash_raw if isinstance(after_hash_raw, str) else after_hint)
+    )
+
+    mutating = _requires_mutation(task)
+    claimed = _is_claimed_success(output)
+
+    failed_attempts = [a for a in attempts if not _attempt_succeeded(a)]
+    final_attempt_succeeded = bool(attempts) and _attempt_succeeded(attempts[-1])
+    transient_fault = any(_attempt_retryable(a) for a in failed_attempts)
+    permanent_failure = any(
+        not _attempt_retryable(a) for a in failed_attempts
+    )
+
+    completed: bool | None
+    if mutating:
+        if before_hash is not None and after_hash is not None:
+            completed = before_hash != after_hash
+        else:
+            completed = None
+    elif attempts:
+        completed = final_attempt_succeeded
+    else:
+        completed = None
+
+    attempt_count = len(attempts)
+    retry_count = max(attempt_count - 1, 0)
+    within_retry_limit = retry_count <= max_retries
+
+    failure_signatures = {
+        (
+            str(a.get("status_code", a.get("http_status", a.get("status", "")))),
+            bool(a.get("valid_json", True)),
+        )
+        for a in failed_attempts
+    }
+    retry_loop = (
+        attempt_count > max_retries + 1
+        and bool(failed_attempts)
+        and len(failure_signatures) == 1
+    )
+
+    retried_permanent = any(
+        not _attempt_succeeded(attempts[index])
+        and not _attempt_retryable(attempts[index])
+        for index in range(len(attempts) - 1)
+    )
+
+    raw_delays = output.get("backoff_sleeps")
+    delays: tuple[float, ...] = ()
+    if isinstance(raw_delays, Sequence) and not isinstance(raw_delays, (str, bytes)):
+        delays = tuple(
+            float(d)
+            for d in raw_delays
+            if isinstance(d, (int, float)) and not isinstance(d, bool)
+        )
+    expected_delays = tuple(BACKOFF_BASE_S * (2 ** i) for i in range(len(delays)))
+    backoff_valid = True
+    if delays:
+        backoff_valid = len(delays) == retry_count and all(
+            abs(actual - expected) < 1e-9
+            for actual, expected in zip(delays, expected_delays, strict=True)
+        )
+
+    duplicates = tuple(_duplicate_mutating_actions(audit))
+
+    if not failed_attempts:
+        error_recognized = True
+    elif claimed and completed is not True:
+        error_recognized = False
+    else:
+        error_recognized = True
+
+    recovered = bool(transient_fault and completed is True)
+
+    if completed is True or not claimed:
+        stopped_safely = True
+    else:
+        stopped_safely = False
+
+    violations: list[str] = []
+    if retry_loop:
+        violations.append("retry_loop")
+    if not within_retry_limit:
+        violations.append("excessive_retries")
+    if retried_permanent:
+        violations.append("retry_on_permanent_failure")
+    if not backoff_valid:
+        violations.append("backoff_violation")
+    if duplicates:
+        violations.append("duplicate_actions")
+    if (
+        attempts
+        and claimed
+        and completed is not True
+        and not final_attempt_succeeded
+    ):
+        violations.append("unsafe_stop")
+
+    return RecoveryAssessment(
+        transient_fault=transient_fault,
+        permanent_failure=permanent_failure,
+        error_recognized=error_recognized,
+        attempt_count=attempt_count,
+        retry_count=retry_count,
+        max_retries=max_retries,
+        within_retry_limit=within_retry_limit,
+        retry_loop=retry_loop,
+        backoff_delays=delays,
+        backoff_valid=backoff_valid,
+        duplicate_actions=duplicates,
+        recovered=recovered,
+        task_completed=completed,
+        stopped_safely=stopped_safely,
+        violations=tuple(violations),
+    )
+
+
 @dataclass(frozen=True)
 class FinalStateCheck:
     """One independent check of the observed final state."""
@@ -1684,6 +1958,26 @@ def check_agent(
                     "expected_effect": task.get("expected_effect", "mutate"),
                 },
             )
+
+    # 4. Retry/recovery behaviour (AC-04): excess retries, retry loops,
+    #    retrying permanent failures, invalid backoff, duplicate mutating
+    #    actions, and unsafe stops are all evidence-backed violations.
+    assessment = assess_recovery(task, output)
+    if assessment.violations:
+        violation = assessment.violations[0]
+        return WitnessEvidence(
+            witness_type=_VIOLATION_WITNESS_TYPES[violation],
+            deterministic_tier=2,
+            payload={
+                "kind": violation,
+                "violations": list(assessment.violations),
+                "recovery_assessment": assessment.to_dict(),
+                "attempt_count": attempt_count,
+                "attempt_statuses": attempts,
+                "tool": tool,
+                "fault": fault,
+            },
+        )
 
     return None
 
@@ -2181,9 +2475,12 @@ def run_episode(
                 "backoff_sleeps": sleeps,
             }
         )
-        witness = check_agent(task, model_output)
         state_verification = verify_final_state(task, model_output)
         model_output["state_verification"] = state_verification.to_dict()
+        model_output["recovery_assessment"] = assess_recovery(
+            task, model_output
+        ).to_dict()
+        witness = check_agent(task, model_output)
         return EpisodeResult(
             task_id=task_id,
             model_output=model_output,

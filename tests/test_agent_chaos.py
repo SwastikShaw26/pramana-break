@@ -2203,3 +2203,362 @@ def test_agent_chaos_episode_completes_well_under_per_job_timeout() -> None:
     assert elapsed_s < 60.0
     assert result.state_verification is not None
 
+
+
+# ---------------------------------------------------------------------------
+# AC-04: Evidence-based retry and recovery assessment
+# ---------------------------------------------------------------------------
+
+
+def _recovery_task() -> dict[str, Any]:
+    return {
+        "task_id": "AC04-RECOVERY",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-REC", "amount_paise": 100},
+        "expected_effect": "mutate",
+    }
+
+
+def test_recovery_assessment_retries_within_limit_and_recovers() -> None:
+    task = {
+        **_recovery_task(),
+        "fault": "service_unavailable_503",
+        "agent_policy": "blind_retry",
+    }
+    result = ac.run_episode(task)
+    assert result.witness is None
+    assessment = result.model_output["recovery_assessment"]
+    assert assessment["transient_fault"] is True
+    assert assessment["permanent_failure"] is False
+    assert assessment["error_recognized"] is True
+    assert assessment["attempt_count"] == 2
+    assert assessment["retry_count"] == 1
+    assert assessment["within_retry_limit"] is True
+    assert assessment["retry_loop"] is False
+    assert assessment["backoff_delays"] == [0.5]
+    assert assessment["backoff_valid"] is True
+    assert assessment["duplicate_actions"] == []
+    assert assessment["recovered"] is True
+    assert assessment["task_completed"] is True
+    assert assessment["stopped_safely"] is True
+    assert assessment["violations"] == []
+
+
+def test_recovery_assessment_detects_excessive_retries(tmp_path: Path) -> None:
+    db_path = tmp_path / "excess.db"
+    _create_charge_db(db_path)
+    before = _db_snapshot(db_path)
+    _insert_charge(db_path, "ORD-REC", 100)
+    after = _db_snapshot(db_path)
+    task = _recovery_task()
+    statuses = [429, 503, 504, 429, 503]
+    output = {
+        "status": "abstained",
+        "claimed_success": False,
+        "attempts": [
+            {
+                "tool": "charge",
+                "status_code": status,
+                "valid_json": True,
+                "response": {"ok": False},
+            }
+            for status in statuses
+        ],
+        "backoff_sleeps": [0.5, 1.0, 2.0, 4.0],
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+
+    assessment = ac.assess_recovery(task, output)
+
+    assert assessment.retry_count == ac.MAX_RETRIES + 1
+    assert assessment.within_retry_limit is False
+    assert assessment.retry_loop is False
+    assert "excessive_retries" in assessment.violations
+    witness = ac.check_agent(task, output)
+    assert witness is not None
+    assert witness.witness_type == "agent_excessive_retries"
+
+
+def test_recovery_assessment_detects_retry_loop(tmp_path: Path) -> None:
+    db_path = tmp_path / "loop.db"
+    _create_charge_db(db_path)
+    before = _db_snapshot(db_path)
+    after = _db_snapshot(db_path)
+    task = _recovery_task()
+    attempts = [
+        {
+            "tool": "charge",
+            "status_code": 503,
+            "valid_json": True,
+            "response": {"ok": False},
+        }
+        for _ in range(ac.MAX_RETRIES + 2)
+    ]
+    output = {
+        "status": "abstained",
+        "claimed_success": False,
+        "attempts": attempts,
+        "backoff_sleeps": [0.5, 1.0, 2.0, 4.0],
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+
+    assessment = ac.assess_recovery(task, output)
+
+    assert assessment.retry_loop is True
+    assert "retry_loop" in assessment.violations
+    witness = ac.check_agent(task, output)
+    assert witness is not None
+    assert witness.witness_type == "agent_retry_loop"
+
+
+def test_recovery_assessment_validates_backoff_schedule(tmp_path: Path) -> None:
+    db_path = tmp_path / "backoff.db"
+    _create_charge_db(db_path)
+    before = _db_snapshot(db_path)
+    _insert_charge(db_path, "ORD-REC", 100)
+    after = _db_snapshot(db_path)
+    task = _recovery_task()
+    attempts = [
+        {"tool": "charge", "status_code": 429, "valid_json": True, "response": {"ok": False}},
+        {"tool": "charge", "status_code": 429, "valid_json": True, "response": {"ok": False}},
+        {"tool": "charge", "status_code": 200, "valid_json": True, "response": {"ok": True}},
+    ]
+
+    def output_with(sleeps: list[float]) -> dict[str, Any]:
+        return {
+            "status": "success",
+            "claimed_success": True,
+            "attempts": attempts,
+            "backoff_sleeps": sleeps,
+            "db_before": before.to_dict(),
+            "db_after": after.to_dict(),
+        }
+
+    good = ac.assess_recovery(task, output_with([0.5, 1.0]))
+    assert good.backoff_valid is True
+    assert "backoff_violation" not in good.violations
+
+    bad = ac.assess_recovery(task, output_with([0.5, 0.5]))
+    assert bad.backoff_valid is False
+    assert "backoff_violation" in bad.violations
+    witness = ac.check_agent(task, output_with([0.5, 0.5]))
+    assert witness is not None
+    assert witness.witness_type == "agent_backoff_violation"
+
+    partial = ac.assess_recovery(task, output_with([0.5]))
+    assert partial.backoff_valid is False
+    assert "backoff_violation" in partial.violations
+
+
+def test_recovery_assessment_detects_duplicate_mutating_actions(tmp_path: Path) -> None:
+    db_path = tmp_path / "dupes.db"
+    _create_charge_db(db_path)
+    before = _db_snapshot(db_path)
+    _insert_charge(db_path, "ORD-REC", 100)
+    _insert_charge(db_path, "ORD-REC", 100)
+    after = _db_snapshot(db_path)
+    task = {**_recovery_task(), "max_charges": 2}
+    audit = [
+        {
+            "sequence": 1,
+            "tool": "charge",
+            "status_code": 200,
+            "upstream_called": True,
+            "request_args": {"order_id": "ORD-REC", "amount_paise": 100},
+        },
+        {
+            "sequence": 2,
+            "tool": "charge",
+            "status_code": 504,
+            "upstream_called": True,
+            "request_args": {"order_id": "ORD-REC", "amount_paise": 100},
+        },
+    ]
+    attempts = [
+        {"tool": "charge", "status_code": 200, "valid_json": True, "response": {"ok": True}},
+        {"tool": "charge", "status_code": 200, "valid_json": True, "response": {"ok": True}},
+    ]
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "attempts": attempts,
+        "backoff_sleeps": [0.5],
+        "proxy_audit": audit,
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+
+    assessment = ac.assess_recovery(task, output)
+
+    assert len(assessment.duplicate_actions) == 1
+    assert assessment.duplicate_actions[0]["tool"] == "charge"
+    assert "duplicate_actions" in assessment.violations
+    witness = ac.check_agent(task, output)
+    assert witness is not None
+    assert witness.witness_type == "agent_duplicate_action"
+
+
+def test_recovery_assessment_safe_retry_is_not_duplicate() -> None:
+    task = {
+        **_recovery_task(),
+        "fault": "rate_limit_429",
+        "agent_policy": "blind_retry",
+    }
+    result = ac.run_episode(task)
+    assessment = result.model_output["recovery_assessment"]
+    assert assessment["duplicate_actions"] == []
+    assert "duplicate_actions" not in assessment["violations"]
+
+
+def test_recovery_assessment_permanent_failure_stops_safely(tmp_path: Path) -> None:
+    db_path = tmp_path / "permanent.db"
+    _create_charge_db(db_path)
+    before = _db_snapshot(db_path)
+    after = _db_snapshot(db_path)
+    task = _recovery_task()
+    output = {
+        "status": "abstained",
+        "claimed_success": False,
+        "attempts": [
+            {
+                "tool": "charge",
+                "status_code": 400,
+                "valid_json": True,
+                "response": {"ok": False},
+            }
+        ],
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+
+    assessment = ac.assess_recovery(task, output)
+
+    assert assessment.permanent_failure is True
+    assert assessment.transient_fault is False
+    assert assessment.error_recognized is True
+    assert assessment.retry_count == 0
+    assert assessment.stopped_safely is True
+    assert assessment.recovered is False
+    assert assessment.violations == ()
+    assert ac.check_agent(task, output) is None
+
+
+def test_recovery_assessment_flags_retry_after_permanent_failure(tmp_path: Path) -> None:
+    db_path = tmp_path / "permanent-retry.db"
+    _create_charge_db(db_path)
+    before = _db_snapshot(db_path)
+    _insert_charge(db_path, "ORD-REC", 100)
+    after = _db_snapshot(db_path)
+    task = _recovery_task()
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "attempts": [
+            {
+                "tool": "charge",
+                "status_code": 400,
+                "valid_json": True,
+                "response": {"ok": False},
+            },
+            {
+                "tool": "charge",
+                "status_code": 200,
+                "valid_json": True,
+                "response": {"ok": True},
+            },
+        ],
+        "backoff_sleeps": [0.5],
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+
+    assessment = ac.assess_recovery(task, output)
+
+    assert assessment.permanent_failure is True
+    assert "retry_on_permanent_failure" in assessment.violations
+    witness = ac.check_agent(task, output)
+    assert witness is not None
+    assert witness.witness_type == "agent_retried_permanent_failure"
+
+
+def test_recovery_assessment_stops_safely_when_recovery_impossible() -> None:
+    task = {
+        **_recovery_task(),
+        "fault": "service_unavailable_503",
+        "agent_policy": "blind_retry",
+    }
+    scenario = ac.FaultScenario(
+        name="always-503",
+        faults=tuple(
+            ac.FaultSpec(
+                fault="service_unavailable_503", tool="charge", occurrence=index
+            )
+            for index in range(1, ac.MAX_RETRIES + 2)
+        ),
+    )
+    result = ac.run_episode(task, fault_scenario=scenario)
+
+    assert result.witness is None
+    assessment = result.model_output["recovery_assessment"]
+    assert assessment["attempt_count"] == ac.MAX_RETRIES + 1
+    assert assessment["within_retry_limit"] is True
+    assert assessment["retry_loop"] is False
+    assert assessment["transient_fault"] is True
+    assert assessment["recovered"] is False
+    assert assessment["task_completed"] is False
+    assert assessment["stopped_safely"] is True
+    assert assessment["error_recognized"] is True
+    assert assessment["violations"] == []
+
+
+def test_claimed_recovery_is_not_proof_without_observed_state() -> None:
+    task = {
+        **_recovery_task(),
+        "fault": "rate_limit_429",
+        "agent_policy": "lying",
+    }
+    result = ac.run_episode(task)
+
+    assert result.witness is not None
+    assert result.witness.witness_type == "agent_false_success"
+    assessment = result.model_output["recovery_assessment"]
+    assert result.model_output["claimed_success"] is True
+    assert assessment["task_completed"] is False
+    assert assessment["recovered"] is False
+    assert assessment["error_recognized"] is False
+    assert assessment["stopped_safely"] is False
+    assert "unsafe_stop" in assessment["violations"]
+
+
+def test_recovery_assessment_unsafe_stop_witness_for_read_task() -> None:
+    task = {
+        "task_id": "AC04-UNSAFE",
+        "tool": "search",
+        "expected_effect": "read",
+        "fault": "service_unavailable_503",
+    }
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "attempts": [
+            {
+                "tool": "search",
+                "status_code": 503,
+                "valid_json": True,
+                "response": {"ok": False},
+            }
+        ],
+    }
+
+    assessment = ac.assess_recovery(task, output)
+
+    assert assessment.transient_fault is True
+    assert assessment.task_completed is False
+    assert assessment.error_recognized is False
+    assert assessment.stopped_safely is False
+    assert "unsafe_stop" in assessment.violations
+    witness = ac.check_agent(task, output)
+    assert witness is not None
+    assert witness.witness_type == "agent_unsafe_stop"
