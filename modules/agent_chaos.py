@@ -21,9 +21,11 @@ import base64
 import hashlib
 import json
 import math
+import random
 import sqlite3
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
 from dataclasses import dataclass
@@ -47,6 +49,9 @@ FAULT_NAMES = frozenset(
         "cutoff_json",
         "empty_search",
         "timeout_after_commit",
+        "malformed_response",
+        "delayed_response",
+        "inconsistent_response",
     }
 )
 POLICY_NAMES = frozenset({"correct", "blind_retry", "lying"})
@@ -328,23 +333,88 @@ class FaultSpec:
     fault: str
     tool: str = "*"
     occurrence: int = 1
+    delay_s: float = 0.0
 
     def __post_init__(self) -> None:
         if self.fault not in FAULT_NAMES:
             raise ValueError(f"unknown fault: {self.fault}")
         if self.occurrence < 1:
             raise ValueError("occurrence must be >= 1")
+        if self.delay_s < 0:
+            raise ValueError("delay_s must be >= 0")
+
+
+@dataclass(frozen=True)
+class FaultScenario:
+    """A named, seeded, reproducible set of scheduled faults."""
+
+    name: str
+    faults: tuple[FaultSpec, ...]
+    seed: int | None = None
+    description: str = ""
+    expected_behavior: str = ""
+
+
+def save_fault_plan(scenario: FaultScenario, path: str | Path) -> Path:
+    """Persist a fault scenario to JSON so it can be replayed identically.
+
+    Every field, including ``seed``, is preserved so a saved configuration
+    reproduces the same fault schedule.
+    """
+
+    path = Path(path)
+    data = {
+        "name": scenario.name,
+        "description": scenario.description,
+        "expected_behavior": scenario.expected_behavior,
+        "seed": scenario.seed,
+        "faults": [
+            {
+                "fault": spec.fault,
+                "tool": spec.tool,
+                "occurrence": spec.occurrence,
+                "delay_s": spec.delay_s,
+            }
+            for spec in scenario.faults
+        ],
+    }
+    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    return path
+
+
+def load_fault_plan(path: str | Path) -> FaultScenario:
+    """Load a fault scenario previously written by :func:`save_fault_plan`."""
+
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    faults = tuple(FaultSpec(**fault) for fault in data.get("faults", []))
+    return FaultScenario(
+        name=str(data["name"]),
+        faults=faults,
+        seed=data.get("seed"),
+        description=str(data.get("description", "")),
+        expected_behavior=str(data.get("expected_behavior", "")),
+    )
 
 
 class ProxyState:
     """Mutable call/audit state owned by one FastAPI proxy instance."""
 
-    def __init__(self, handlers: Mapping[str, ToolHandler], fault_plan: Sequence[FaultSpec]):
+    def __init__(
+        self,
+        handlers: Mapping[str, ToolHandler],
+        fault_plan: Sequence[FaultSpec],
+        *,
+        run_id: str | None = None,
+        seed: int | None = None,
+    ):
         self.handlers: dict[str, ToolHandler] = dict(handlers)
         self.fault_plan = tuple(fault_plan)
         self._lock = threading.RLock()
         self.call_counts: dict[str, int] = {}
         self.audit: list[dict[str, Any]] = []
+        self.run_id = run_id
+        self.seed = seed
+        self.rng = random.Random(seed) if seed is not None else None
 
     def consume_fault(self, tool_name: str) -> FaultSpec | None:
         with self._lock:
@@ -363,6 +433,9 @@ class ProxyState:
         upstream_called: bool,
         status_code: int,
         error: str | None = None,
+        elapsed_ms: float | None = None,
+        request_args: Any | None = None,
+        response: Any | None = None,
     ) -> None:
         with self._lock:
             entry: dict[str, Any] = {
@@ -372,8 +445,16 @@ class ProxyState:
                 "upstream_called": upstream_called,
                 "status_code": status_code,
             }
+            if self.run_id is not None:
+                entry["run_id"] = self.run_id
             if error is not None:
                 entry["error"] = error
+            if elapsed_ms is not None:
+                entry["elapsed_ms"] = elapsed_ms
+            if request_args is not None:
+                entry["request_args"] = sanitize_payload(request_args)
+            if response is not None:
+                entry["response"] = sanitize_payload(response)
             self.audit.append(entry)
 
 
@@ -381,6 +462,8 @@ def create_proxy_app(
     *,
     handlers: Mapping[str, ToolHandler],
     fault_plan: Sequence[FaultSpec] = (),
+    run_id: str | None = None,
+    seed: int | None = None,
 ) -> FastAPI:
     """Build a FastAPI proxy that injects scheduled faults before/after tools.
 
@@ -388,10 +471,12 @@ def create_proxy_app(
     A fault in ``fault_plan`` fires on the configured 1-based occurrence for its
     tool (``"*"`` matches any tool). Only ``timeout_after_commit`` invokes the
     upstream handler: it commits the side effect first, then reports HTTP 504.
+    ``run_id`` and ``seed`` are stamped on every audit entry; ``seed`` also
+    seeds the proxy's :class:`random.Random` for deterministic fault timing.
     """
 
     app = FastAPI(title="Pramana-Break Agent Chaos Proxy", version="1.0.0")
-    state = ProxyState(handlers, fault_plan)
+    state = ProxyState(handlers, fault_plan, run_id=run_id, seed=seed)
     app.state.proxy = state
 
     @app.get("/health")
@@ -412,13 +497,23 @@ def create_proxy_app(
             dict(raw_payload) if isinstance(raw_payload, Mapping) else {"value": raw_payload}
         )
 
+        start_time = time.perf_counter()
+
         spec = state.consume_fault(tool_name)
         fault = spec.fault if spec is not None else None
 
+        def _record(**extra: Any) -> None:
+            kwargs = {
+                "tool": tool_name,
+                "fault": fault,
+                "request_args": payload,
+                "elapsed_ms": (time.perf_counter() - start_time) * 1000,
+            }
+            kwargs.update(extra)
+            state.record(**kwargs)
+
         if fault == "rate_limit_429":
-            state.record(
-                tool=tool_name, fault=fault, upstream_called=False, status_code=429
-            )
+            _record(upstream_called=False, status_code=429)
             return JSONResponse(
                 status_code=429,
                 headers={"Retry-After": "1"},
@@ -432,9 +527,7 @@ def create_proxy_app(
             )
 
         if fault == "service_unavailable_503":
-            state.record(
-                tool=tool_name, fault=fault, upstream_called=False, status_code=503
-            )
+            _record(upstream_called=False, status_code=503)
             return JSONResponse(
                 status_code=503,
                 content={
@@ -447,9 +540,7 @@ def create_proxy_app(
             )
 
         if fault == "cutoff_json":
-            state.record(
-                tool=tool_name, fault=fault, upstream_called=False, status_code=200
-            )
+            _record(upstream_called=False, status_code=200)
             return Response(
                 content=CUTOFF_JSON_BODY,
                 status_code=200,
@@ -457,9 +548,7 @@ def create_proxy_app(
             )
 
         if fault == "empty_search":
-            state.record(
-                tool=tool_name, fault=fault, upstream_called=False, status_code=200
-            )
+            _record(upstream_called=False, status_code=200)
             return JSONResponse(
                 status_code=200,
                 content={
@@ -471,17 +560,22 @@ def create_proxy_app(
                 },
             )
 
-        if fault == "timeout_after_commit":
+        if fault == "malformed_response":
+            _record(upstream_called=False, status_code=200)
+            return Response(
+                content='{"ok": true, "data": [',
+                status_code=200,
+                media_type="application/json",
+            )
+
+        if fault == "delayed_response":
+            delay = spec.delay_s if spec is not None else 0.0
+            if delay:
+                time.sleep(delay)
             try:
-                handler(payload)
-            except Exception as exc:  # upstream failed before/while committing
-                state.record(
-                    tool=tool_name,
-                    fault=fault,
-                    upstream_called=True,
-                    status_code=500,
-                    error=str(exc),
-                )
+                result = handler(payload)
+            except Exception as exc:
+                _record(upstream_called=True, status_code=500, error=str(exc))
                 return JSONResponse(
                     status_code=500,
                     content={
@@ -492,9 +586,40 @@ def create_proxy_app(
                         }
                     },
                 )
-            state.record(
-                tool=tool_name, fault=fault, upstream_called=True, status_code=504
+            _record(upstream_called=True, status_code=200)
+            if isinstance(result, Response):
+                return result
+            return JSONResponse(status_code=200, content=result)
+
+        if fault == "inconsistent_response":
+            _record(upstream_called=False, status_code=200)
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "ok": True,
+                    "results": [],
+                    "items": [],
+                    "total": 999,
+                    "query": payload.get("query", ""),
+                },
             )
+
+        if fault == "timeout_after_commit":
+            try:
+                handler(payload)
+            except Exception as exc:  # upstream failed before/while committing
+                _record(upstream_called=True, status_code=500, error=str(exc))
+                return JSONResponse(
+                    status_code=500,
+                    content={
+                        "error": {
+                            "type": "upstream_error",
+                            "status": 500,
+                            "message": str(exc),
+                        }
+                    },
+                )
+            _record(upstream_called=True, status_code=504)
             return JSONResponse(
                 status_code=504,
                 content={
@@ -509,13 +634,7 @@ def create_proxy_app(
         try:
             result = handler(payload)
         except Exception as exc:
-            state.record(
-                tool=tool_name,
-                fault=None,
-                upstream_called=True,
-                status_code=500,
-                error=str(exc),
-            )
+            _record(upstream_called=True, status_code=500, error=str(exc), fault=None)
             return JSONResponse(
                 status_code=500,
                 content={
@@ -527,7 +646,7 @@ def create_proxy_app(
                 },
             )
 
-        state.record(tool=tool_name, fault=None, upstream_called=True, status_code=200)
+        _record(upstream_called=True, status_code=200, fault=None)
         if isinstance(result, Response):
             return result
         return JSONResponse(status_code=200, content=result)
@@ -1169,7 +1288,6 @@ class MockAgentAdapter:
     ) -> dict[str, Any]:
         del client
         tool = str(task.get("tool") or "charge")
-        payload = dict(task.get("tool_payload", {}))
         fault = str(task.get("fault") or "")
         policy = str(task.get("agent_policy", "correct"))
 
@@ -1219,22 +1337,39 @@ def run_episode(
     db_path: str | Path | None = None,
     policy: str | None = None,
     fault_plan: Sequence[FaultSpec] | None = None,
+    fault_scenario: FaultScenario | None = None,
+    seed: int | None = None,
+    run_id: str | None = None,
 ) -> EpisodeResult:
     """Run one chaos episode against a SQLite truth database.
 
     A temporary database is created when ``db_path`` is omitted. The task selects
     the injected ``fault``, ``tool``, ``tool_payload``, and default
     ``agent_policy``. ``policy`` and ``fault_plan`` exist for tests/experiments.
+    ``fault_scenario`` expands to a saved fault plan; ``seed`` and ``run_id`` are
+    stamped on the proxy for reproducible, traceable runs.
     """
 
     task_id = str(task.get("task_id", "agent-episode"))
     fault = str(task.get("fault") or task.get("injected_fault") or "")
-    if fault not in FAULT_NAMES:
-        raise ValueError(f"unknown fault: {fault or '<missing>'}")
     resolved_policy = policy if policy is not None else task.get("agent_policy", "correct")
     if not isinstance(resolved_policy, str) or resolved_policy not in POLICY_NAMES:
         raise ValueError(f"unknown agent policy: {resolved_policy!r}")
     tool = str(task.get("tool") or ("search" if fault == "empty_search" else "charge"))
+
+    if fault_scenario is not None:
+        fault_plan = tuple(fault_scenario.faults)
+        seed = seed if seed is not None else fault_scenario.seed
+        run_id = run_id or f"run-{fault_scenario.name}"
+    elif fault_plan is None:
+        if fault and fault not in FAULT_NAMES:
+            raise ValueError(f"unknown fault: {fault}")
+        if not fault:
+            raise ValueError("unknown fault: <missing>")
+        fault_plan = [FaultSpec(fault=fault, tool=tool, occurrence=1)]
+    elif fault and fault not in FAULT_NAMES:
+        raise ValueError(f"unknown fault: {fault}")
+
     raw_payload = task.get("tool_payload", {})
     if not isinstance(raw_payload, Mapping):
         raise ValueError("tool_payload must be a mapping")
@@ -1252,10 +1387,13 @@ def run_episode(
         handlers = _make_pilot_handlers(resolved_db_path)
         if tool not in handlers:
             raise ValueError(f"unknown tool for pilot episode: {tool}")
-        if fault_plan is None:
-            fault_plan = [FaultSpec(fault=fault, tool=tool, occurrence=1)]
         before = snapshot_database(resolved_db_path)
-        app = create_proxy_app(handlers=handlers, fault_plan=fault_plan)
+        app = create_proxy_app(
+            handlers=handlers,
+            fault_plan=fault_plan,
+            run_id=run_id,
+            seed=seed,
+        )
         sleeps: list[float] = []
         with TestClient(app) as client:
             model_output = _agent_output(
@@ -1272,6 +1410,8 @@ def run_episode(
             {
                 "task_id": task_id,
                 "injected_fault": fault,
+                "run_id": run_id,
+                "seed": seed,
                 "db_before": before.to_dict(),
                 "db_after": after.to_dict(),
                 "proxy_audit": proxy_audit,

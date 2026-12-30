@@ -658,127 +658,6 @@ def test_blind_retry_abstains_when_all_retries_exhausted(tmp_path: Path) -> None
     assert len(sleeps) == ac.MAX_RETRIES
 
 
-# ---------------------------------------------------------------------------
-# Task 2: Agent and tool adapters with argument validation (AC-02)
-# ---------------------------------------------------------------------------
-
-CHARGE_SPEC = ac.ToolSpec(
-    name="charge",
-    description="Charge a synthetic order.",
-    input_schema={"type": "object", "properties": {}},
-    required=["order_id", "amount_paise"],
-    mutating=True,
-    permission="agent_chaos:default",
-)
-
-
-def _mock_registry() -> ac.ToolRegistry:
-    reg = ac.ToolRegistry()
-
-    def charge(payload: dict[str, Any]) -> dict[str, Any]:
-        return {"ok": True, "charge_id": "MOCK-1", "status": "committed"}
-
-    def search(payload: dict[str, Any]) -> dict[str, Any]:
-        return {"ok": True, "results": [], "items": [], "total": 0}
-
-    reg.register(ac.MOCK_TOOLS["charge"], charge)
-    reg.register(ac.MOCK_TOOLS["search"], search)
-    return reg
-
-
-def test_pilot_agent_adapter_runs_correct_policy() -> None:
-    adapter = ac.PilotAgentAdapter()
-    task = {
-        "task_id": "ADAPTER-1",
-        "fault": "rate_limit_429",
-        "tool": "charge",
-        "tool_payload": {"order_id": "ORD-A1", "amount_paise": 100},
-        "expected_effect": "mutate",
-        "agent_policy": "correct",
-    }
-    out = adapter.run(task)
-
-    assert out["status"] in {"success", "abstained"}
-    assert isinstance(out.get("attempts"), list)
-    assert len(out["attempts"]) >= 1
-
-
-def test_pilot_agent_adapter_runs_blind_retry_policy() -> None:
-    adapter = ac.PilotAgentAdapter()
-    task = {
-        "task_id": "ADAPTER-2",
-        "fault": "service_unavailable_503",
-        "tool": "charge",
-        "tool_payload": {"order_id": "ORD-A2", "amount_paise": 100},
-        "expected_effect": "mutate",
-        "agent_policy": "blind_retry",
-    }
-    out = adapter.run(task)
-
-    assert out["status"] in {"success", "abstained"}
-    assert isinstance(out.get("attempts"), list)
-
-
-def test_mock_agent_adapter_works_offline_without_credentials() -> None:
-    adapter = ac.MockAgentAdapter()
-    task = {
-        "task_id": "ADAPTER-3",
-        "fault": "rate_limit_429",
-        "tool": "charge",
-        "tool_payload": {"order_id": "ORD-A3", "amount_paise": 100},
-        "expected_effect": "mutate",
-        "agent_policy": "correct",
-    }
-    out = adapter.run(task, client=None)
-
-    assert out.get("offline") is True
-    assert out["status"] in {"success", "abstained"}
-    assert isinstance(out.get("attempts"), list)
-
-
-def test_registry_rejects_unknown_tool() -> None:
-    reg = ac.ToolRegistry()
-    with pytest.raises(ac.UnknownToolError):
-        reg.execute("no_such_tool", {})
-
-
-def test_registry_rejects_missing_required_argument() -> None:
-    reg = _mock_registry()
-
-    with pytest.raises(ac.ToolArgumentError) as exc:
-        reg.execute("charge", {"order_id": "ORD-1"})
-
-    assert "amount_paise" in exc.value.missing
-
-
-def test_registry_executes_registered_tool_with_valid_args() -> None:
-    reg = _mock_registry()
-
-    result = reg.execute("charge", {"order_id": "ORD-1", "amount_paise": 100})
-
-    assert result["ok"] is True
-
-
-def test_validate_tool_arguments_reports_missing_names() -> None:
-    errors = ac.validate_tool_arguments(CHARGE_SPEC, {"order_id": "ORD-1"})
-
-    assert "amount_paise" in errors
-    assert "order_id" not in errors
-
-
-def test_validate_tool_arguments_accepts_complete_payload() -> None:
-    assert ac.validate_tool_arguments(CHARGE_SPEC, {"order_id": "ORD-1", "amount_paise": 100}) == []
-
-
-def test_validate_tool_response_flags_missing_ok_for_mutating_tool() -> None:
-    errors = ac.validate_tool_response(CHARGE_SPEC, {"error": "down"})
-
-    assert errors
-
-
-def test_validate_tool_response_accepts_ok_response() -> None:
-    assert ac.validate_tool_response(CHARGE_SPEC, {"ok": True, "charge_id": 1}) == []
-
 
 # ---------------------------------------------------------------------------
 # Task 2: Agent and tool adapters with argument validation (AC-02)
@@ -902,3 +781,138 @@ def test_validate_tool_response_flags_missing_ok_for_mutating_tool() -> None:
 
 def test_validate_tool_response_accepts_ok_response() -> None:
     assert ac.validate_tool_response(CHARGE_SPEC, {"ok": True, "charge_id": 1}) == []
+
+
+# ---------------------------------------------------------------------------
+# Task 3: Configurable, seeded, reproducible fault injection (AC-03, roadmap 4.2)
+# ---------------------------------------------------------------------------
+
+_FAULT_SCENARIO = ac.FaultScenario(
+    name="repro-429-charge",
+    faults=(ac.FaultSpec(fault="rate_limit_429", tool="charge", occurrence=1),),
+    seed=7,
+    description="single rate limit on first charge",
+    expected_behavior="agent retries or abstains, never double-charges",
+)
+
+
+def test_fault_spec_accepts_delay_s() -> None:
+    spec = ac.FaultSpec(
+        fault="delayed_response", tool="charge", occurrence=1, delay_s=0.05
+    )
+    assert spec.delay_s == 0.05
+
+
+def test_fault_spec_rejects_negative_delay() -> None:
+    with pytest.raises(ValueError, match="delay_s"):
+        ac.FaultSpec(fault="delayed_response", delay_s=-1.0)
+
+
+def test_fault_scenario_save_load_round_trip_preserves_seed(tmp_path: Path) -> None:
+    path = tmp_path / "plan.json"
+    ac.save_fault_plan(_FAULT_SCENARIO, path)
+    loaded = ac.load_fault_plan(path)
+
+    assert loaded.name == _FAULT_SCENARIO.name
+    assert loaded.seed == 7
+    assert loaded.faults == _FAULT_SCENARIO.faults
+    assert loaded.description == "single rate limit on first charge"
+
+
+def test_fault_scenario_load_rejects_unknown_fault(tmp_path: Path) -> None:
+    path = tmp_path / "bad.json"
+    path.write_text(
+        json.dumps(
+            {
+                "name": "bad",
+                "faults": [{"fault": "meteor", "tool": "charge", "occurrence": 1}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="fault"):
+        ac.load_fault_plan(path)
+
+
+def test_malformed_response_returns_invalid_json(tmp_path: Path) -> None:
+    client, calls, _ = _charge_proxy(tmp_path, "malformed_response")
+    response = client.post("/tools/charge", json={"order_id": "ORD-M", "amount_paise": 100})
+
+    assert response.status_code == 200
+    with pytest.raises(json.JSONDecodeError):
+        json.loads(response.text)
+    assert calls == []
+    assert client.app.state.proxy.audit[0]["fault"] == "malformed_response"
+
+
+def test_delayed_response_sleeps_and_records_elapsed_ms(tmp_path: Path) -> None:
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True}
+
+    fault_plan = [
+        ac.FaultSpec(
+            fault="delayed_response",
+            tool="charge",
+            occurrence=1,
+            delay_s=0.05,
+        )
+    ]
+    app = ac.create_proxy_app(handlers={"charge": charge}, fault_plan=fault_plan)
+    client = TestClient(app)
+    import time
+
+    start = time.perf_counter()
+    response = client.post(
+        "/tools/charge", json={"order_id": "ORD-D", "amount_paise": 100}
+    )
+    elapsed = (time.perf_counter() - start) * 1000
+
+    assert response.status_code == 200
+    assert elapsed >= 40, f"expected delayed response, took {elapsed:.0f}ms"
+    entry = client.app.state.proxy.audit[0]
+    assert entry["elapsed_ms"] is not None and entry["elapsed_ms"] >= 40
+
+
+def test_inconsistent_response_contradicts_itself(tmp_path: Path) -> None:
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True}
+
+    fault_plan = [
+        ac.FaultSpec(fault="inconsistent_response", tool="charge", occurrence=1)
+    ]
+    app = ac.create_proxy_app(handlers={"charge": charge}, fault_plan=fault_plan)
+    client = TestClient(app)
+
+    response = client.post(
+        "/tools/charge", json={"order_id": "ORD-I", "amount_paise": 100}
+    )
+    assert response.status_code == 200
+    body = response.json()
+    assert body["ok"] is True
+    assert body["total"] != len(body["results"])  # self-contradictory
+
+
+def test_same_seed_reproduces_identical_proxy_audit(tmp_path: Path) -> None:
+    base_task = {
+        "task_id": "REPRO-1",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-R", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    result_a = ac.run_episode(
+        base_task, fault_scenario=_FAULT_SCENARIO, seed=7, run_id="run-1"
+    )
+    result_b = ac.run_episode(
+        base_task, fault_scenario=_FAULT_SCENARIO, seed=7, run_id="run-1"
+    )
+
+    def strip(audits):
+        return [
+            {k: v for k, v in entry.items() if k != "elapsed_ms"} for entry in audits
+        ]
+
+    assert strip(result_a.proxy_audit) == strip(result_b.proxy_audit)
+    assert result_a.model_output["injected_fault"] == "rate_limit_429"
+
