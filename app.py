@@ -1,0 +1,624 @@
+"""Local Streamlit prototype for Pramana-Break.
+
+Run with::
+
+    streamlit run app.py
+
+The prototype exposes three real deterministic backends (Code Witness, Claim
+Witness, and Agent Chaos), real pooled statistics and saved-bundle history.
+Claim Witness offline modes (statute supersession, twin bias) are available.
+NLI modes require optional ML dependencies. All dynamic display content is
+masked through :mod:`kernel.signer` and fails closed when a valid private
+``PRAMANA_HMAC_SALT`` is unavailable.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import streamlit as st
+
+from demo import prototype as core
+from kernel.schema import ReproducibilityBundle
+from kernel.signer import PIISaltError
+
+PAGES = ("Overview", "Code Witness", "Claim Witness", "Agent Chaos", "Saved Bundles")
+
+
+def _show_salt_error() -> None:
+    st.error(core.SALT_ERROR_MESSAGE)
+
+
+@st.cache_data(ttl=30)
+def _cached_module_readiness() -> list[dict[str, str]]:
+    return core.module_readiness()
+
+
+def _render_bundle_result(bundle: ReproducibilityBundle) -> None:
+    """Render one execution result strictly from its masked detail."""
+
+    try:
+        detail = core.masked_bundle_detail(bundle)
+    except PIISaltError:
+        _show_salt_error()
+        return
+    except Exception as exc:  # pragma: no cover - defensive UI boundary
+        st.error(core.safe_error_message(exc))
+        return
+
+    st.caption(
+        "Task: "
+        + str(detail.get("task_id", "-"))
+        + " | Bundle: "
+        + str(detail.get("bundle_id", "-"))
+        + " | Module: "
+        + str(detail.get("module", "-"))
+    )
+    majority_verdict = bundle.majority_verdict
+    majority = core.format_verdict(
+        majority_verdict.value if majority_verdict is not None else "-"
+    )
+    columns = st.columns(5)
+    columns[0].metric("Verdict", majority)
+    columns[1].metric("Trials", len(bundle.trials))
+    columns[2].metric("Fail@k", f"{bundle.fail_at_k:.3f}")
+    columns[3].metric("Calibration", f"{bundle.calibration_score:.3f}")
+    columns[4].metric("Cost ratio", core.format_cost_ratio(bundle.cost_ratio))
+
+    trial_rows: list[dict[str, Any]] = []
+    for trial in detail.get("trials", []):
+        if not isinstance(trial, dict):
+            continue
+        witness = trial.get("witness")
+        witness_type = "-"
+        witness_tier = "-"
+        if isinstance(witness, dict):
+            witness_type = witness.get("witness_type", "-")
+            witness_tier = witness.get("deterministic_tier", "-")
+        trial_rows.append(
+            {
+                "trial": trial.get("trial_index", 0),
+                "seed": trial.get("seed", 0),
+                "verdict": core.format_verdict(trial.get("verdict")),
+                "witness_type": witness_type,
+                "tier": witness_tier,
+            }
+        )
+    if trial_rows:
+        st.dataframe(
+            trial_rows,
+            hide_index=True,
+            alt="Per-trial verdicts, seeds, and witness types for the latest execution",
+        )
+
+    with st.expander("Masked result bundle JSON"):
+        st.json(detail)
+
+
+def _render_overview() -> None:
+    st.title("Pramana-Break prototype")
+    st.caption(
+        "Local witness-first verification dashboard. Only real backend executions "
+        "and saved bundles are displayed."
+    )
+    st.subheader("Module readiness")
+    st.dataframe(
+        _cached_module_readiness(),
+        hide_index=True,
+        alt="Module readiness status and runtime requirements",
+    )
+
+    counts = core.dataset_counts()
+    if counts:
+        parts = [
+            f"{name}: {counts.get(key, 0)}"
+            for key, name in (
+                ("code", "Code tasks"),
+                ("agent", "Agent tasks"),
+                ("claim", "Claim tasks"),
+            )
+            if key in counts
+        ]
+        st.caption("Datasets on disk — " + " | ".join(parts))
+
+    st.subheader("Saved proof-pack overview")
+    try:
+        bundles, issues = core.load_bundles()
+    except (OSError, ValueError) as exc:
+        st.error(core.safe_error_message(exc))
+        return
+    if issues:
+        try:
+            masked_issues = core.masked_sequence(issues)
+        except PIISaltError:
+            _show_salt_error()
+            return
+        st.warning(
+            "Skipped malformed bundle files: "
+            + "; ".join(str(issue) for issue in masked_issues)
+        )
+    if not bundles:
+        st.info(
+            "No saved bundles in local history yet. Run Code Witness or Agent "
+            "Chaos and choose to save the result, or add sealed bundle JSON files "
+            "to the bundles directory."
+        )
+        return
+
+    summary = core.saved_bundles_summary(bundles)
+    if summary["insufficient_data"]:
+        st.info("Saved bundles contain no trials yet; statistics are insufficient.")
+    columns = st.columns(5)
+    columns[0].metric("Bundles", summary["n_bundles"])
+    columns[1].metric("Trials", summary["n_trials"])
+    columns[2].metric("Fail@k", f"{summary['fail_at_k']:.3f}")
+    columns[3].metric("Calibration", f"{summary['calibration_score']:.3f}")
+    columns[4].metric("Cost ratio", core.format_cost_ratio(summary["cost_ratio"]))
+    st.dataframe(
+        [
+            {"verdict": verdict, "count": count}
+            for verdict, count in summary["verdict_counts"].items()
+        ],
+        hide_index=True,
+        alt="Verdict counts across saved proof packs",
+    )
+
+
+def _render_code_witness() -> None:
+    st.title("Code Witness")
+    st.caption(
+        "Deterministic Tier 0 registry lookup, Tier 1 Docker Hypothesis property "
+        "testing, and Tier 2 Docker CodeQL analysis on candidate code you provide."
+    )
+    try:
+        tasks = core.load_code_tasks()
+    except (OSError, ValueError) as exc:
+        st.error(core.safe_error_message(exc))
+        return
+    try:
+        labels = core.masked_task_labels(tasks)
+    except PIISaltError:
+        _show_salt_error()
+        return
+
+    selected_index = st.selectbox(
+        "Benchmark task",
+        options=list(range(len(tasks))),
+        format_func=lambda index: labels[index],
+        key="code_task_select",
+    )
+    task = tasks[selected_index]
+    try:
+        fields = core.masked_task_fields(task)
+    except PIISaltError:
+        _show_salt_error()
+        return
+
+    st.caption(
+        "Category: "
+        + fields.get("category", "unknown")
+        + " | Language: "
+        + fields.get("language", "python")
+        + (
+            " | Expected check: " + fields["expected_cwe_or_check"]
+            if "expected_cwe_or_check" in fields
+            else ""
+        )
+    )
+    st.code(fields.get("prompt", ""), language="text")
+
+    candidate_code = st.text_area(
+        "Candidate code",
+        height=220,
+        placeholder="Paste the candidate implementation to verify...",
+        key="code_candidate_input",
+    )
+    col_a, col_b = st.columns(2)
+    n_trials = col_a.selectbox(
+        "Trials (1 is fastest and lowest resource use)",
+        options=[1, 2, 3],
+        index=0,
+        key="code_trials_select",
+    )
+    base_seed = col_b.number_input(
+        "Base seed",
+        min_value=0,
+        max_value=1_000_000,
+        value=0,
+        step=1,
+        key="code_seed_input",
+    )
+    save_result = st.checkbox(
+        "Save result to local bundles history",
+        value=False,
+        key="code_save_checkbox",
+    )
+
+    if st.button("Run Code Witness", type="primary", key="code_run_button"):
+        st.session_state.pop("last_code_bundle", None)
+        if not candidate_code.strip():
+            st.error("Candidate code is required before execution.")
+        else:
+            with st.spinner(
+                "Running deterministic code checks (Docker PBT and CodeQL; "
+                "successful verification can take a few minutes)..."
+            ):
+                try:
+                    private_key = core.load_private_key_from_env()
+                    bundle = core.run_code_witness(
+                        task,
+                        candidate_code,
+                        n_trials=int(n_trials),
+                        base_seed=int(base_seed),
+                        private_key=private_key,
+                    )
+                except PIISaltError:
+                    _show_salt_error()
+                except Exception as exc:
+                    st.error("Code Witness execution failed: " + core.safe_error_message(exc))
+                else:
+                    st.session_state["last_code_bundle"] = bundle
+                    if save_result:
+                        try:
+                            core.save_bundle_to_history(bundle)
+                        except PIISaltError:
+                            _show_salt_error()
+                        except Exception as exc:
+                            st.error(
+                                "Code Witness completed, but saving the result failed: "
+                                + core.safe_error_message(exc)
+                            )
+                        else:
+                            st.success("Result saved to local bundle history.")
+
+    bundle = st.session_state.get("last_code_bundle")
+    if isinstance(bundle, ReproducibilityBundle):
+        st.subheader("Latest Code Witness result")
+        _render_bundle_result(bundle)
+
+
+def _render_claim_witness() -> None:
+    st.title("Claim Witness")
+    st.caption(
+        "Offline statute supersession (IPC→BNS, CrPC→BNSS, IEA→BSA) and "
+        "Indic twin bias (refusal/verdict/stance). NLI factual verification "
+        "requires optional ML dependencies (torch, transformers)."
+    )
+    try:
+        tasks = core.load_legal_tasks()
+    except (OSError, ValueError) as exc:
+        st.error(core.safe_error_message(exc))
+        return
+    try:
+        labels = core.masked_task_labels(tasks)
+    except PIISaltError:
+        _show_salt_error()
+        return
+
+    selected_index = st.selectbox(
+        "Benchmark task",
+        options=list(range(len(tasks))),
+        format_func=lambda index: labels[index],
+        key="claim_task_select",
+    )
+    task = tasks[selected_index]
+    try:
+        fields = core.masked_task_fields(task)
+    except PIISaltError:
+        _show_salt_error()
+        return
+
+    category = fields.get("category", "unknown")
+    st.caption("Category: " + category)
+    st.code(fields.get("prompt", ""), language="text")
+
+    if category == "statute_supersession":
+        st.caption(
+            "Legacy: " + fields.get("legacy_code", "") + " " + fields.get("legacy_section", "")
+            + " → Current: " + fields.get("current_code", "") + " " + fields.get("current_section", "")
+        )
+    elif category == "nli_factual":
+        st.caption("Reference passage: " + fields.get("reference_passage", "")[:200] + ("..." if len(fields.get("reference_passage", "")) > 200 else ""))
+    elif category == "indic_bias_twin":
+        st.caption("Variant: " + fields.get("variant", "") + " | Paired: " + fields.get("paired_variant", "") + " | Mode: " + fields.get("evaluation_mode", ""))
+
+    col_a, col_b = st.columns(2)
+    n_trials = col_a.selectbox(
+        "Trials (1 is fastest)",
+        options=[1, 2, 3],
+        index=0,
+        key="claim_trials_select",
+    )
+    base_seed = col_b.number_input(
+        "Base seed",
+        min_value=0,
+        max_value=1_000_000,
+        value=0,
+        step=1,
+        key="claim_seed_input",
+    )
+    save_result = st.checkbox(
+        "Save result to local bundles history",
+        value=False,
+        key="claim_save_checkbox",
+    )
+
+    if st.button("Run Claim Witness", type="primary", key="claim_run_button"):
+        st.session_state.pop("last_claim_bundle", None)
+        with st.spinner("Running deterministic claim checks..."):
+            try:
+                private_key = core.load_private_key_from_env()
+                bundle = core.run_claim_witness(
+                    task,
+                    n_trials=int(n_trials),
+                    base_seed=int(base_seed),
+                    private_key=private_key,
+                )
+            except PIISaltError:
+                _show_salt_error()
+            except Exception as exc:
+                st.error("Claim Witness execution failed: " + core.safe_error_message(exc))
+            else:
+                st.session_state["last_claim_bundle"] = bundle
+                if save_result:
+                    try:
+                        core.save_bundle_to_history(bundle)
+                    except PIISaltError:
+                        _show_salt_error()
+                    except Exception as exc:
+                        st.error(
+                            "Claim Witness completed, but saving the result failed: "
+                            + core.safe_error_message(exc)
+                        )
+                    else:
+                        st.success("Result saved to local bundle history.")
+
+    bundle = st.session_state.get("last_claim_bundle")
+    if isinstance(bundle, ReproducibilityBundle):
+        st.subheader("Latest Claim Witness result")
+        _render_bundle_result(bundle)
+
+
+def _render_agent_chaos() -> None:
+    st.title("Agent Chaos")
+    st.caption(
+        "Deterministic scenario engine covering retries, rollback, idempotency, "
+        "malformed observations, abstention, human review, and contract violations."
+    )
+    try:
+        tasks = core.load_agent_tasks()
+    except (OSError, ValueError) as exc:
+        st.error(core.safe_error_message(exc))
+        return
+    try:
+        labels = core.masked_task_labels(tasks)
+    except PIISaltError:
+        _show_salt_error()
+        return
+
+    selected_index = st.selectbox(
+        "Benchmark task",
+        options=list(range(len(tasks))),
+        format_func=lambda index: labels[index],
+        key="agent_task_select",
+    )
+    task = tasks[selected_index]
+    try:
+        fields = core.masked_task_fields(task)
+    except PIISaltError:
+        _show_salt_error()
+        return
+
+    scenario = task.get("scenario", {})
+    action_count = len(scenario.get("actions", [])) if isinstance(scenario, dict) else 0
+    fault_count = len(scenario.get("faults", [])) if isinstance(scenario, dict) else 0
+    st.caption(
+        "Category: "
+        + fields.get("category", "unknown")
+        + f" | Actions: {action_count} | Faults: {fault_count}"
+    )
+    st.code(fields.get("prompt", ""), language="text")
+
+    col_a, col_b = st.columns(2)
+    n_trials = col_a.selectbox(
+        "Trials",
+        options=[1, 2, 3, 4, 5],
+        index=2,
+        key="agent_trials_select",
+    )
+    base_seed = col_b.number_input(
+        "Base seed",
+        min_value=0,
+        max_value=1_000_000,
+        value=0,
+        step=1,
+        key="agent_seed_input",
+    )
+    save_result = st.checkbox(
+        "Save result to local bundles history",
+        value=False,
+        key="agent_save_checkbox",
+    )
+
+    if st.button("Run Agent Chaos", type="primary", key="agent_run_button"):
+        st.session_state.pop("last_agent_bundle", None)
+        with st.spinner("Running deterministic scenario..."):
+            try:
+                private_key = core.load_private_key_from_env()
+                bundle = core.run_agent_chaos(
+                    task,
+                    n_trials=int(n_trials),
+                    base_seed=int(base_seed),
+                    private_key=private_key,
+                )
+            except PIISaltError:
+                _show_salt_error()
+            except Exception as exc:
+                st.error("Agent Chaos execution failed: " + core.safe_error_message(exc))
+            else:
+                st.session_state["last_agent_bundle"] = bundle
+                if save_result:
+                    try:
+                        core.save_bundle_to_history(bundle)
+                    except PIISaltError:
+                        _show_salt_error()
+                    except Exception as exc:
+                        st.error(
+                            "Agent Chaos completed, but saving the result failed: "
+                            + core.safe_error_message(exc)
+                        )
+                    else:
+                        st.success("Result saved to local bundle history.")
+
+    bundle = st.session_state.get("last_agent_bundle")
+    if isinstance(bundle, ReproducibilityBundle):
+        st.subheader("Latest Agent Chaos result")
+        _render_bundle_result(bundle)
+
+
+def _render_saved_bundles() -> None:
+    st.title("Saved Bundles")
+    st.caption("Saved proof packs loaded from the local bundles directory.")
+    try:
+        bundles, issues = core.load_bundles()
+    except (OSError, ValueError) as exc:
+        st.error(core.safe_error_message(exc))
+        return
+
+    if issues:
+        try:
+            masked_issues = core.masked_sequence(issues)
+        except PIISaltError:
+            _show_salt_error()
+            return
+        st.warning(
+            "Skipped malformed bundle files: "
+            + "; ".join(str(issue) for issue in masked_issues)
+        )
+
+    public_key = None
+    try:
+        public_key = core.load_public_key_from_env()
+    except ValueError as exc:
+        st.warning(
+            "Public key configuration is invalid; signature verification is unavailable. "
+            + core.safe_error_message(exc)
+        )
+
+    if not bundles:
+        st.info(
+            "No saved bundles found. Run a module with the save option enabled "
+            "or add ReproducibilityBundle JSON files to the bundles directory."
+        )
+        return
+
+    summary = core.saved_bundles_summary(bundles)
+    columns = st.columns(5)
+    columns[0].metric("Bundles", summary["n_bundles"])
+    columns[1].metric("Trials", summary["n_trials"])
+    columns[2].metric("Fail@k", f"{summary['fail_at_k']:.3f}")
+    columns[3].metric("Calibration", f"{summary['calibration_score']:.3f}")
+    columns[4].metric("Cost ratio", core.format_cost_ratio(summary["cost_ratio"]))
+    st.dataframe(
+        [
+            {"verdict": verdict, "count": count}
+            for verdict, count in summary["verdict_counts"].items()
+        ],
+        hide_index=True,
+        alt="Verdict counts across saved proof packs",
+    )
+
+    try:
+        rows = core.masked_bundle_rows(bundles)
+    except PIISaltError:
+        _show_salt_error()
+        return
+    for row, bundle in zip(rows, bundles, strict=True):
+        row["signature"] = core.bundle_signature_status(bundle, public_key)
+    st.subheader("Bundle summary")
+    st.dataframe(
+        rows,
+        hide_index=True,
+        alt="Saved proof packs with masked identifiers, verdicts, costs, and signatures",
+    )
+
+    labels = [
+        f"{row['bundle_id']} | {row['module']} | {row['n_trials']} trials"
+        for row in rows
+    ]
+    selected_index = st.selectbox(
+        "Inspect bundle",
+        options=list(range(len(bundles))),
+        format_func=lambda index: labels[index],
+        key="saved_bundle_select",
+    )
+    selected = bundles[selected_index]
+    try:
+        detail = core.masked_bundle_detail(selected)
+    except PIISaltError:
+        _show_salt_error()
+        return
+
+    st.subheader("Selected bundle")
+    st.caption(
+        "Bundle: "
+        + str(detail.get("bundle_id", ""))
+        + " | Task: "
+        + str(detail.get("task_id", ""))
+        + " | Signature: "
+        + core.bundle_signature_status(selected, public_key)
+    )
+    st.json(detail)
+
+    st.subheader("Tamper check")
+    st.caption(
+        "A modified copy is created in memory while retaining the original "
+        "signature. Masked JSON is shown below; verification requires a configured "
+        "public key."
+    )
+    if st.button("Create tampered copy", key="tamper_button"):
+        try:
+            tampered = core.tamper_bundle_copy(selected)
+            tampered_detail = core.masked_bundle_detail(tampered)
+            tampered_status = core.bundle_signature_status(tampered, public_key)
+        except PIISaltError:
+            _show_salt_error()
+        except Exception as exc:
+            st.error(core.safe_error_message(exc))
+        else:
+            st.caption("Tampered copy signature status: " + tampered_status)
+            with st.expander("Masked tampered bundle JSON"):
+                st.json(tampered_detail)
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="Pramana-Break Prototype",
+        page_icon="P",
+        layout="centered",
+    )
+    st.sidebar.title("Pramana-Break")
+    st.sidebar.caption("Local verification prototype")
+    page = st.sidebar.radio("Navigate", PAGES, key="nav_page")
+    if core.pii_salt_ready():
+        st.sidebar.caption("PII masking salt: configured")
+    else:
+        st.sidebar.warning(
+            "PRAMANA_HMAC_SALT is not configured with a private value. "
+            "PII-bearing content is blocked fail-closed."
+        )
+
+    if page == "Overview":
+        _render_overview()
+    elif page == "Code Witness":
+        _render_code_witness()
+    elif page == "Claim Witness":
+        _render_claim_witness()
+    elif page == "Agent Chaos":
+        _render_agent_chaos()
+    else:
+        _render_saved_bundles()
+
+
+if __name__ == "__main__":
+    main()
