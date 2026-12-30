@@ -1,0 +1,21 @@
+{
+  "bundle_id": "demo_claim_abstain_statute011",
+  "task_id": "statute_011",
+  "template_id": "demo",
+  "module": "claim_witness",
+  "model_id": "manual-offline-demo",
+  "timestamp_utc": "2026-12-29T16:38:18.975323Z",
+  "ntp_source": "time.nplindia.org",
+  "prompt_sha256": "0a7e94dde520fc19271b56015cfcfb2cd57cb07f32d5720661ed3a0bde48fc20",
+  "trials": [
+    {
+      "trial_index": 0,
+      "seed": 42,
+      "verdict": "CALIBRATED_ABSTENTION",
+      "witness": null,
+      "verification_cost_usd": 0.0,
+      "generation_cost_usd": 0.0
+    }
+  ],
+  "signature_hex": "b52fc18a176b6aa9e6b372dcab9ceca0b0a41f2541202a45adcd84b14f34452482a4c934794dddf71f754180b977f816946a94149878a7b903916c28e3207a0a"
+}

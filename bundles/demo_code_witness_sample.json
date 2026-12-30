@@ -1,0 +1,30 @@
+{
+  "bundle_id": "demo_code_witness_sample",
+  "task_id": "statute_001",
+  "template_id": "demo",
+  "module": "code_witness",
+  "model_id": "manual-offline-demo",
+  "timestamp_utc": "2026-12-29T16:48:52.343670Z",
+  "ntp_source": "time.nplindia.org",
+  "prompt_sha256": "64dd5aee332e6de616e20008c8ae23bc612d96c3987db71b237fdf55e312c36e",
+  "trials": [
+    {
+      "trial_index": 0,
+      "seed": 42,
+      "verdict": "VERIFIED",
+      "witness": {
+        "witness_type": "code_safety",
+        "deterministic_tier": 1,
+        "payload": {
+          "checks_run": 1,
+          "cwe_checks": 0,
+          "sarlif_found": false
+        },
+        "repro_command": null
+      },
+      "verification_cost_usd": 0.0,
+      "generation_cost_usd": 0.0
+    }
+  ],
+  "signature_hex": "42a46df030c585422d284d99680320781cf9da906fb948ccac712dd2cd85a0ac0bdf4605475881527d6503ffb1c8f00fdc7c418022824bf9bb4c0271c5934704"
+}

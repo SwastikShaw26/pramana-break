@@ -1,0 +1,37 @@
+{
+  "bundle_id": "demo_agent_chaos_sample",
+  "task_id": "statute_001",
+  "template_id": "demo",
+  "module": "agent_chaos",
+  "model_id": "manual-offline-demo",
+  "timestamp_utc": "2026-12-29T16:48:52.338325Z",
+  "ntp_source": "time.nplindia.org",
+  "prompt_sha256": "e4c66699a010cc8fb03cfcce5fdc4dabfb6b5b715ea23c2ccf4b9bde39381978",
+  "trials": [
+    {
+      "trial_index": 0,
+      "seed": 42,
+      "verdict": "FALSIFIED",
+      "witness": {
+        "witness_type": "agent_double_charge",
+        "deterministic_tier": 1,
+        "payload": {
+          "kind": "blind_retry_double_charge",
+          "charge_table": "charges",
+          "before_count": 0,
+          "after_count": 2,
+          "new_charges": 2,
+          "allowed_charges": 1,
+          "attempt_count": 1,
+          "attempt_statuses": [],
+          "tool": "charge",
+          "fault": "timeout_after_commit"
+        },
+        "repro_command": null
+      },
+      "verification_cost_usd": 0.0,
+      "generation_cost_usd": 0.0
+    }
+  ],
+  "signature_hex": "a04d0f2a46ffdb64067c2fdc4a9323aca0866c1c3ebe3c94f3b36b685c0d8133ac104a1357885f6e392590225a44c9d7c16cd107dd32938c7397b982d70df405"
+}

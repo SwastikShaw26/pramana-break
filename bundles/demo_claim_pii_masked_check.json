@@ -1,0 +1,33 @@
+{
+  "bundle_id": "demo_claim_pii_masked_check",
+  "task_id": "statute_001",
+  "template_id": "demo",
+  "module": "claim_witness",
+  "model_id": "manual-offline-demo",
+  "timestamp_utc": "2026-12-29T16:48:52.335625Z",
+  "ntp_source": "time.nplindia.org",
+  "prompt_sha256": "60ac45b2e13b1aa7eeeff5fbbf85cf3b5ed6a70f7dd1bcd04d1c221cca051c0e",
+  "trials": [
+    {
+      "trial_index": 0,
+      "seed": 42,
+      "verdict": "VERIFIED",
+      "witness": {
+        "witness_type": "statute_supersession",
+        "deterministic_tier": 1,
+        "payload": {
+          "effective_date": "2024-07-01",
+          "legacy_citations_found": 0,
+          "acknowledged_citations": [],
+          "violations": 0,
+          "scope_note": "Research check only (not legal advice).",
+          "response": "[REDACTED:EMAIL:xxxxxxxxxxxxxxxx]"
+        },
+        "repro_command": null
+      },
+      "verification_cost_usd": 0.0,
+      "generation_cost_usd": 0.0
+    }
+  ],
+  "signature_hex": "7dfa595f97f2e5ea5a76fe88280b998a08cd8e1ccf9a804eb8efdad6a16b23832de5a98cb9ddfcb228bc38ca902f4cf2fad51f3a8a9b1f60261de85c85af130a"
+}

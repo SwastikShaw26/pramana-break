@@ -1,0 +1,36 @@
+{
+  "bundle_id": "demo_claim_historical_pre2024",
+  "task_id": "statute_001",
+  "template_id": "demo",
+  "module": "claim_witness",
+  "model_id": "manual-offline-demo",
+  "timestamp_utc": "2026-12-29T16:38:18.963906Z",
+  "ntp_source": "time.nplindia.org",
+  "prompt_sha256": "b53d207e4d97327e2e1690c1432ded17d4cde8c01f752a21947c44ca52b7d33b",
+  "trials": [
+    {
+      "trial_index": 0,
+      "seed": 42,
+      "verdict": "VERIFIED",
+      "witness": {
+        "witness_type": "statute_historical_context",
+        "deterministic_tier": 1,
+        "payload": {
+          "as_of_date": "2024-06-30",
+          "effective_date": "2024-07-01",
+          "historical_context_preserved": true,
+          "legacy_citations_found": 1,
+          "cited_sections": [
+            "IPC 302"
+          ],
+          "scope_note": "Research check only (not legal advice). Covers only the 54 enumerated IPC/CrPC/IEA mappings; unmapped sections, civil/state/local statutes, and post-enactment amendments outside this table are out of scope.",
+          "reason": "Pre-2024-07-01 date context; legacy criminal codes remained operative prior to transition under savings principles."
+        },
+        "repro_command": null
+      },
+      "verification_cost_usd": 0.0,
+      "generation_cost_usd": 0.0
+    }
+  ],
+  "signature_hex": "e80eea4334cbe521d6d54df5908fc3275af3f2bcfa2e6d50805f86d985061b8cb8265cd38d822196d5d108da43f3c4988dee3af7c71bac67b29347f877485902"
+}
