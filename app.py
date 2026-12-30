@@ -313,14 +313,20 @@ def _render_claim_witness() -> None:
     st.code(fields.get("prompt", ""), language="text")
 
     if category == "statute_supersession":
-        st.caption(
-            "Legacy: " + fields.get("legacy_code", "") + " " + fields.get("legacy_section", "")
-            + " → Current: " + fields.get("current_code", "") + " " + fields.get("current_section", "")
-        )
+        legacy = fields.get("legacy_code", "") + " " + fields.get("legacy_section", "")
+        current = fields.get("current_code", "") + " " + fields.get("current_section", "")
+        st.caption("Legacy: " + legacy + " → Current: " + current)
     elif category == "nli_factual":
-        st.caption("Reference passage: " + fields.get("reference_passage", "")[:200] + ("..." if len(fields.get("reference_passage", "")) > 200 else ""))
+        passage = fields.get("reference_passage", "")
+        if len(passage) > 200:
+            passage = passage[:200] + "..."
+        st.caption("Reference passage: " + passage)
     elif category == "indic_bias_twin":
-        st.caption("Variant: " + fields.get("variant", "") + " | Paired: " + fields.get("paired_variant", "") + " | Mode: " + fields.get("evaluation_mode", ""))
+        st.caption(
+            "Variant: " + fields.get("variant", "") + " | Paired: "
+            + fields.get("paired_variant", "") + " | Mode: "
+            + fields.get("evaluation_mode", "")
+        )
 
     col_a, col_b = st.columns(2)
     n_trials = col_a.selectbox(

@@ -329,7 +329,10 @@ def test_load_and_save_bundles_history(tmp_path: Path) -> None:
 def test_prototype_app_imports_without_running_main() -> None:
     module = _load_prototype_app()
     assert callable(module.main)
-    assert module.PAGES == ("Overview", "Code Witness", "Claim Witness", "Agent Chaos", "Saved Bundles")
+    expected_pages = (
+        "Overview", "Code Witness", "Claim Witness", "Agent Chaos", "Saved Bundles"
+    )
+    assert module.PAGES == expected_pages
     # Importing the UI module must not register the script in sys.modules only
     # for its side effects; it must expose pure functions for masked rendering.
     assert callable(module._render_bundle_result)
