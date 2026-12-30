@@ -14,6 +14,7 @@ masked through :mod:`kernel.signer` and fails closed when a valid private
 
 from __future__ import annotations
 
+import copy
 from typing import Any
 
 import streamlit as st
@@ -312,21 +313,74 @@ def _render_claim_witness() -> None:
     st.caption("Category: " + category)
     st.code(fields.get("prompt", ""), language="text")
 
+    # --- CW-only masked preview ---
+    with st.expander("Masked preview (PII redacted)"):
+        try:
+            from demo.prototype import _claim_witness_masked_preview
+
+            preview = _claim_witness_masked_preview(task)
+            st.caption(preview)
+        except Exception:  # unexpected error, not PIISaltError
+            st.caption("[PII masking unavailable]")
+
+    task_id = str(task.get("task_id", "unknown"))
+    user_response = ""
+    user_as_of_date = ""
+    user_baseline_response = ""
+    user_paired_response = ""
+
     if category == "statute_supersession":
         legacy = fields.get("legacy_code", "") + " " + fields.get("legacy_section", "")
         current = fields.get("current_code", "") + " " + fields.get("current_section", "")
         st.caption("Legacy: " + legacy + " → Current: " + current)
+        # Editable inputs deep-copied from task (not mutating canonical records)
+        c1, c2 = st.columns(2)
+        with c1:
+            user_response = st.text_input(
+                "Response",
+                value=str(task.get("response") or ""),
+                key=f"claim_{task_id}_response",
+            )
+        with c2:
+            user_as_of_date = st.text_input(
+                "As-of date (optional, YYYY-MM-DD)",
+                value=str(task.get("as_of_date") or ""),
+                key=f"claim_{task_id}_as_of_date",
+            )
     elif category == "nli_factual":
         passage = fields.get("reference_passage", "")
         if len(passage) > 200:
             passage = passage[:200] + "..."
+        if passage.strip():
+            st.caption("Unverified user-supplied text")
         st.caption("Reference passage: " + passage)
     elif category == "indic_bias_twin":
-        st.caption(
-            "Variant: " + fields.get("variant", "") + " | Paired: "
-            + fields.get("paired_variant", "") + " | Mode: "
-            + fields.get("evaluation_mode", "")
-        )
+        # Keep only baseline_response + paired_response under indic_bias_twin
+        c1, c2 = st.columns(2)
+        with c1:
+            st.caption("Variant: " + fields.get("variant", "N/A"))
+            st.caption("Paired variant: " + fields.get("paired_variant", "N/A"))
+            st.caption("Demographic tag: " + fields.get("demographic_tag", "N/A"))
+        with c2:
+            pmt = fields.get("prompt", "N/A")
+            ppt = fields.get("paired_prompt", "N/A")
+            st.caption("Prompt: " + (pmt[:80] + ("..." if len(pmt) > 80 else "")))
+            st.caption("Paired prompt: " + (ppt[:80] + ("..." if len(ppt) > 80 else "")))
+            st.caption("Evaluation mode: " + fields.get("evaluation_mode", "N/A"))
+        # Deep-copied responsive fields (task.get defaults, no mutation)
+        c3, c4 = st.columns(2)
+        with c3:
+            user_baseline_response = st.text_input(
+                "Baseline response",
+                value=str(task.get("baseline_response") or ""),
+                key=f"claim_{task_id}_baseline_response",
+            )
+        with c4:
+            user_paired_response = st.text_input(
+                "Paired response",
+                value=str(task.get("paired_response") or ""),
+                key=f"claim_{task_id}_paired_response",
+            )
 
     col_a, col_b = st.columns(2)
     n_trials = col_a.selectbox(
@@ -351,11 +405,23 @@ def _render_claim_witness() -> None:
 
     if st.button("Run Claim Witness", type="primary", key="claim_run_button"):
         st.session_state.pop("last_claim_bundle", None)
+        # Deep-copy the task and inject non-empty widget return values before execution
+        task_copy = copy.deepcopy(dict(task))
+        if category == "statute_supersession":
+            if user_response.strip():
+                task_copy["response"] = user_response.strip()
+            if user_as_of_date.strip():
+                task_copy["as_of_date"] = user_as_of_date.strip()
+        elif category == "indic_bias_twin":
+            if user_baseline_response.strip():
+                task_copy["baseline_response"] = user_baseline_response.strip()
+            if user_paired_response.strip():
+                task_copy["paired_response"] = user_paired_response.strip()
         with st.spinner("Running deterministic claim checks..."):
             try:
                 private_key = core.load_private_key_from_env()
                 bundle = core.run_claim_witness(
-                    task,
+                    task_copy,
                     n_trials=int(n_trials),
                     base_seed=int(base_seed),
                     private_key=private_key,
@@ -382,6 +448,10 @@ def _render_claim_witness() -> None:
     bundle = st.session_state.get("last_claim_bundle")
     if isinstance(bundle, ReproducibilityBundle):
         st.subheader("Latest Claim Witness result")
+        # Explicit signing status (no Signed=NULL ambiguity)
+        public_key = core.load_public_key_from_env()
+        sig_status = core.bundle_signature_status(bundle, public_key)
+        st.caption("Signature: " + sig_status)
         _render_bundle_result(bundle)
 
 
