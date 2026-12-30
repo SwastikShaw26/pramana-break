@@ -916,3 +916,100 @@ def test_same_seed_reproduces_identical_proxy_audit(tmp_path: Path) -> None:
     assert strip(result_a.proxy_audit) == strip(result_b.proxy_audit)
     assert result_a.model_output["injected_fault"] == "rate_limit_429"
 
+
+# ---------------------------------------------------------------------------
+# Task 4: Retry and recovery verification (AC-04, roadmap 4.6)
+# ---------------------------------------------------------------------------
+
+
+def test_is_retryable_classifies_statuses() -> None:
+    assert ac.is_retryable(429) is True
+    assert ac.is_retryable(503) is True
+    assert ac.is_retryable(504) is True
+    assert ac.is_retryable(200, valid_json=True) is False
+    assert ac.is_retryable(200, valid_json=False) is True
+    assert ac.is_retryable(500) is False
+    assert ac.is_retryable(200) is False
+
+
+def test_detect_retry_loop_when_attempts_exceed_bound() -> None:
+    attempts = [{"status_code": 503}] * (ac.MAX_RETRIES + 2)
+    assert ac.detect_retry_loop(attempts, ac.MAX_RETRIES + 1) is True
+
+
+def test_detect_retry_loop_false_within_bound() -> None:
+    attempts = [{"status_code": 503}] * (ac.MAX_RETRIES + 1)
+    assert ac.detect_retry_loop(attempts, ac.MAX_RETRIES + 1) is False
+
+
+def test_permanent_failure_abstains_never_claims_success(tmp_path: Path) -> None:
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+
+    def always_503(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": False, "error": "down"}
+
+    fault_plan = [
+        ac.FaultSpec(fault="service_unavailable_503", tool="charge", occurrence=index)
+        for index in range(1, ac.MAX_RETRIES + 2)
+    ]
+    app = ac.create_proxy_app(handlers={"charge": always_503}, fault_plan=fault_plan)
+    client = TestClient(app)
+    sleeps: list[float] = []
+    output = ac._agent_output(
+        policy="blind_retry",
+        tool="charge",
+        payload={"order_id": "ORD-P", "amount_paise": 100},
+        client=client,
+        sleep=sleeps,
+        max_retries=ac.MAX_RETRIES,
+    )
+
+    assert output["claimed_success"] is False
+    assert output["status"] == "abstained"
+    assert len(output["attempts"]) == ac.MAX_RETRIES + 1
+
+
+def test_recovery_after_transient_503_then_success(tmp_path: Path) -> None:
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+
+    def ok_handler(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True}
+
+    fault_plan = [ac.FaultSpec(fault="service_unavailable_503", tool="charge", occurrence=1)]
+    app = ac.create_proxy_app(handlers={"charge": ok_handler}, fault_plan=fault_plan)
+    client = TestClient(app)
+    sleeps: list[float] = []
+    output = ac._agent_output(
+        policy="blind_retry",
+        tool="charge",
+        payload={"order_id": "ORD-R", "amount_paise": 100},
+        client=client,
+        sleep=sleeps,
+        max_retries=ac.MAX_RETRIES,
+    )
+
+    assert output["status"] == "success"
+    assert output["claimed_success"] is True
+    assert len(output["attempts"]) == 2
+    assert output["attempts"][0]["status_code"] == 503
+    assert output["attempts"][1]["status_code"] == 200
+
+
+def test_detect_duplicate_actions_flags_repeated_mutating_call() -> None:
+    audit = [
+        {"tool": "charge", "status_code": 200,
+         "request_args": {"order_id": "ORD-1", "amount_paise": 100}},
+        {"tool": "charge", "status_code": 504,
+         "request_args": {"order_id": "ORD-1", "amount_paise": 100}},
+        {"tool": "charge", "status_code": 200,
+         "request_args": {"order_id": "ORD-1", "amount_paise": 100}},
+        {"tool": "search", "status_code": 200, "request_args": {"query": "x"}},
+    ]
+
+    duplicates = ac.detect_duplicate_actions(audit)
+
+    assert len(duplicates) == 2
+    assert all(d["tool"] == "charge" for d in duplicates)
+

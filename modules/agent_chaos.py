@@ -877,6 +877,53 @@ def _attempt_count(output: Mapping[str, Any]) -> int:
     return 0
 
 
+def is_retryable(status_code: int, valid_json: bool = True) -> bool:
+    """Decide whether a single tool attempt is worth retrying.
+
+    Transient HTTP errors (429, 503, 504) and unparseable responses are
+    retryable; permanent errors and clean successes are not.
+    """
+    if status_code in {429, 503, 504}:
+        return True
+    if not valid_json:
+        return True
+    return False
+
+
+def detect_retry_loop(attempts: Sequence[dict[str, Any]], max_attempts: int) -> bool:
+    """Return True when retry attempts have exhausted the permitted bound.
+
+    A retry loop is surfaced when the number of attempts exceeds the configured
+    maximum, so a caller can stop safely instead of retrying forever.
+    """
+    if max_attempts < 1:
+        raise ValueError("max_attempts must be >= 1")
+    return len(attempts) > max_attempts
+
+
+def detect_duplicate_actions(audit: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return audit entries that repeat a prior tool call with the same args.
+
+    Repeating the same mutating call (same tool and request arguments) is a
+    candidate double action: the first call may already have committed, so a
+    subsequent identical call risks an unsafe side effect such as a double
+    charge.
+    """
+
+    seen: set[tuple[str, str]] = set()
+    duplicates: list[dict[str, Any]] = []
+    for entry in audit:
+        key = (
+            str(entry.get("tool", "")),
+            _canonical_json(entry.get("request_args", {})),
+        )
+        if key in seen:
+            duplicates.append(entry)
+        else:
+            seen.add(key)
+    return duplicates
+
+
 def check_agent(
     task_input: Mapping[str, Any],
     model_output: Mapping[str, Any] | Any,
