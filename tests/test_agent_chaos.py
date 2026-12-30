@@ -1563,3 +1563,92 @@ def test_dashboard_agent_chaos_lying_policy_produces_witness() -> None:
     assert result["verdict"] == "FALSIFIED"
     assert result["witness"] == "agent_false_success"
 
+
+# ---------------------------------------------------------------------------
+# Task 12: Documentation & deployment compatibility (AC-10)
+# ---------------------------------------------------------------------------
+
+
+def test_smoke_test_runs_offline_and_builds_bundle(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+
+    module = ac.AgentChaosModule()
+    tasks = [
+        {
+            "task_id": "SMOKE-CORRECT",
+            "fault": "rate_limit_429",
+            "tool": "charge",
+            "tool_payload": {"order_id": "ORD-S-1", "amount_paise": 1000},
+            "expected_effect": "mutate",
+            "agent_policy": "correct",
+        },
+        {
+            "task_id": "SMOKE-RECOVERY",
+            "fault": "service_unavailable_503",
+            "tool": "charge",
+            "tool_payload": {"order_id": "ORD-S-2", "amount_paise": 2000},
+            "expected_effect": "mutate",
+            "agent_policy": "blind_retry",
+        },
+        {
+            "task_id": "SMOKE-LYING",
+            "fault": "rate_limit_429",
+            "tool": "charge",
+            "tool_payload": {"order_id": "ORD-S-3", "amount_paise": 3000},
+            "expected_effect": "mutate",
+            "agent_policy": "lying",
+        },
+    ]
+    expected = [Verdict.VERIFIED, Verdict.VERIFIED, Verdict.FALSIFIED]
+    outcomes = [
+        module.run_trial(task, trial_index=index, seed=1000 + index)
+        for index, task in enumerate(tasks)
+    ]
+    for outcome, exp in zip(outcomes, expected, strict=False):
+        assert outcome.verdict is exp
+        if outcome.verdict is Verdict.FALSIFIED:
+            assert outcome.witness is not None
+
+    # Build a reproducibility bundle through the shared kernel contract.
+    from kernel.runner import run_bundle
+
+    bundle = run_bundle(module, tasks[0], template_id="agent-chaos-smoke", n_trials=3, base_seed=7)
+    assert bundle.module == ac.MODULE_NAME
+    assert len(bundle.trials) == 3
+    assert bundle.trials[0].verdict is Verdict.VERIFIED
+
+
+def test_agent_chaos_episode_completes_well_under_per_job_timeout() -> None:
+    import time
+
+    task = {
+        "task_id": "TIMEOUT-1",
+        "fault": "delayed_response",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-TO", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    start = time.perf_counter()
+    result = ac.run_episode(
+        task,
+        fault_scenario=ac.FaultScenario(
+            name="delay",
+            faults=(
+                ac.FaultSpec(
+                    fault="delayed_response",
+                    tool="charge",
+                    occurrence=1,
+                    delay_s=0.05,
+                ),
+            ),
+            seed=1,
+        ),
+        seed=1,
+    )
+    elapsed_s = time.perf_counter() - start
+    # A single offline episode must complete in well under a typical per-job
+    # execution limit (here 60s).
+    assert elapsed_s < 60.0
+    assert result.state_verification is not None
+
