@@ -3886,3 +3886,405 @@ def test_ac03_agent_and_harness_failures_remain_distinguishable() -> None:
     assert harness_outcome.witness is not None
     assert harness_outcome.witness.witness_type == "agent_chaos_infrastructure_error"
     assert ac.witness_failure_origin(harness_outcome.witness) == "infrastructure"
+
+
+# ---------------------------------------------------------------------------
+# AC-02: Agent/tool interfaces, validation, offline mocks, permissions
+# ---------------------------------------------------------------------------
+
+
+class _CustomChargeAdapter:
+    """Minimal provider-independent adapter used to verify the public protocol."""
+
+    name = "custom-offline"
+
+    def __init__(self, *, lie: bool = False) -> None:
+        self.lie = lie
+
+    def run(
+        self,
+        task: Mapping[str, Any],
+        *,
+        client: Any | None = None,
+    ) -> dict[str, Any]:
+        assert client is not None
+        tool = str(task.get("tool") or "charge")
+        response = client.post(
+            f"/tools/{tool}", json=dict(task.get("tool_payload", {}))
+        )
+        try:
+            body = response.json()
+            valid_json = True
+        except ValueError:
+            body = {"raw_text": response.text}
+            valid_json = False
+        succeeded = (
+            response.status_code == 200
+            and valid_json
+            and isinstance(body, Mapping)
+            and body.get("ok") is True
+        )
+        return {
+            "status": "success" if succeeded else "abstained",
+            "claimed_success": True if self.lie else succeeded,
+            "http_status": response.status_code,
+            "attempts": [
+                {
+                    "tool": tool,
+                    "status_code": response.status_code,
+                    "valid_json": valid_json,
+                    "response": body,
+                }
+            ],
+        }
+
+
+def test_ac02_schema_rejects_unknown_argument_before_handler() -> None:
+    spec = ac.ToolSpec(
+        name="strict_tool",
+        description="Strict test tool.",
+        input_schema={
+            "type": "object",
+            "properties": {"value": {"type": "integer", "minimum": 1}},
+            "required": ["value"],
+            "additionalProperties": False,
+        },
+        required=["value"],
+    )
+    called: list[dict[str, Any]] = []
+
+    def handler(payload: dict[str, Any]) -> dict[str, Any]:
+        called.append(payload)
+        return {"ok": True}
+
+    registry = ac.ToolRegistry()
+    registry.register(spec, handler)
+
+    with pytest.raises(ac.ToolArgumentError):
+        registry.execute("strict_tool", {"value": 1, "extra": "nope"})
+
+    assert called == []
+    assert registry.denials[-1]["reason"] == "invalid_arguments"
+    assert any("extra" in error for error in registry.denials[-1]["errors"])
+
+
+def test_ac02_schema_required_comes_from_input_schema_too() -> None:
+    spec = ac.ToolSpec(
+        name="schema_required",
+        description="Required keys declared in the schema.",
+        input_schema={
+            "type": "object",
+            "properties": {"order_id": {"type": "string", "minLength": 1}},
+            "required": ["order_id"],
+        },
+        required=[],
+    )
+    assert ac.validate_tool_arguments(spec, {}) == ["order_id"]
+
+
+def test_ac02_schema_validates_nested_objects_arrays_and_enums() -> None:
+    spec = ac.ToolSpec(
+        name="nested_tool",
+        description="Nested schema test tool.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "order": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "minLength": 1}
+                    },
+                    "required": ["id"],
+                    "additionalProperties": False,
+                },
+                "tags": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                    "minItems": 1,
+                    "maxItems": 2,
+                },
+                "mode": {"type": "string", "enum": ["safe", "fast"]},
+            },
+            "required": ["order", "tags"],
+            "additionalProperties": False,
+        },
+        required=["order", "tags"],
+    )
+    errors = ac.validate_tool_argument_types(
+        spec,
+        {
+            "order": {"wrong": "x"},
+            "tags": ["ok", 2, ""],
+            "mode": "reckless",
+        },
+    )
+    joined = " | ".join(errors)
+
+    assert "order" in joined and "missing required property 'id'" in joined
+    assert "order" in joined and "unexpected property 'wrong'" in joined
+    assert "tags[1]" in joined and "expected string" in joined
+    assert "tags[2]" in joined and "minLength" in joined
+    assert "mode" in joined and "not one of" in joined
+
+    empty_tags = ac.validate_tool_argument_types(
+        spec,
+        {"order": {"id": "O-1"}, "tags": [], "mode": "safe"},
+    )
+    assert any("tags" in error and "minItems" in error for error in empty_tags)
+
+
+@pytest.mark.parametrize(
+    "bad_response",
+    [
+        {"not_ok": True},
+        ["not", "a", "mapping"],
+    ],
+)
+def test_ac02_registry_rejects_invalid_tool_response(
+    bad_response: Any,
+) -> None:
+    def handler(payload: dict[str, Any]) -> Any:
+        del payload
+        return bad_response
+
+    registry = ac.PermissionRegistry()
+    registry.register(ac.MOCK_TOOLS["charge"], handler)
+    registry.grant("charge", granted_by="operator")
+
+    with pytest.raises(ac.ToolResponseError):
+        registry.execute(
+            "charge", {"order_id": "ORD-RESP", "amount_paise": 100}
+        )
+
+    assert registry.denials[-1]["reason"] == "invalid_response"
+
+
+def test_ac02_permission_registry_execute_enforces_deny_by_default() -> None:
+    called: list[dict[str, Any]] = []
+
+    def handler(payload: dict[str, Any]) -> dict[str, Any]:
+        called.append(payload)
+        return {"ok": True}
+
+    registry = ac.PermissionRegistry()
+    registry.register(ac.MOCK_TOOLS["charge"], handler)
+
+    with pytest.raises(ac.ToolPermissionDenied):
+        registry.execute(
+            "charge", {"order_id": "ORD-DENY", "amount_paise": 100}
+        )
+
+    assert called == []
+    assert registry.denials[-1]["reason"] == "not_permitted"
+
+
+def test_ac02_proxy_rejects_schema_invalid_request_before_fault() -> None:
+    called: list[dict[str, Any]] = []
+
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        called.append(payload)
+        return {"ok": True, "charge_id": 1}
+
+    registry = ac.PermissionRegistry()
+    registry.register(ac.MOCK_TOOLS["charge"], charge)
+    registry.grant("charge", granted_by="operator")
+    app = ac.create_proxy_app(
+        handlers={"charge": charge},
+        fault_plan=[
+            ac.FaultSpec(fault="rate_limit_429", tool="charge", occurrence=1)
+        ],
+        permission_registry=registry,
+    )
+
+    with TestClient(app) as client:
+        extra = client.post(
+            "/tools/charge",
+            json={"order_id": "ORD-BAD", "amount_paise": 100, "extra": True},
+        )
+        wrong_type = client.post(
+            "/tools/charge",
+            json={"order_id": "ORD-BAD", "amount_paise": "100"},
+        )
+        valid = client.post(
+            "/tools/charge",
+            json={"order_id": "ORD-GOOD", "amount_paise": 100},
+        )
+        audit = client.app.state.proxy.audit
+
+    assert extra.status_code == 400
+    assert wrong_type.status_code == 400
+    assert extra.json()["error"]["type"] == "invalid_tool_arguments"
+    assert wrong_type.json()["error"]["type"] == "invalid_tool_arguments"
+    assert valid.status_code == 429
+    assert called == []
+    assert [entry["status_code"] for entry in audit] == [400, 400, 429]
+    assert audit[0]["fault"] is None and audit[0]["upstream_called"] is False
+    assert audit[1]["fault"] is None and audit[1]["upstream_called"] is False
+    assert audit[2]["fault"] == "rate_limit_429"
+
+
+def test_ac02_proxy_rejects_malformed_or_non_object_request_body() -> None:
+    def get_charges(payload: dict[str, Any]) -> dict[str, Any]:
+        del payload
+        return {"ok": True, "charges": [], "count": 0}
+
+    registry = ac.PermissionRegistry()
+    registry.register(ac.MOCK_TOOLS["get_charges"], get_charges)
+    registry.grant("get_charges", granted_by="operator")
+    app = ac.create_proxy_app(
+        handlers={"get_charges": get_charges},
+        permission_registry=registry,
+    )
+
+    with TestClient(app) as client:
+        malformed = client.post(
+            "/tools/get_charges",
+            content="{not-json",
+            headers={"content-type": "application/json"},
+        )
+        non_object = client.post("/tools/get_charges", json=[1, 2])
+        valid = client.post("/tools/get_charges", json={})
+
+    assert malformed.status_code == 400
+    assert non_object.status_code == 400
+    assert valid.status_code == 200
+
+
+def test_ac02_proxy_rejects_invalid_tool_response() -> None:
+    called = {"count": 0}
+
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        called["count"] += 1
+        return {"ok": False, "error": "declared failure"}
+
+    registry = ac.PermissionRegistry()
+    registry.register(ac.MOCK_TOOLS["charge"], charge)
+    registry.grant("charge", granted_by="operator")
+    app = ac.create_proxy_app(
+        handlers={"charge": charge},
+        permission_registry=registry,
+    )
+
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            "/tools/charge",
+            json={"order_id": "ORD-BADRESP", "amount_paise": 100},
+        )
+        audit = client.app.state.proxy.audit
+
+    assert response.status_code == 500
+    assert response.json()["error"]["type"] == "upstream_error"
+    assert "ok=true" in response.json()["error"]["message"]
+    assert called["count"] == 1
+    assert registry.denials[-1]["reason"] == "invalid_response"
+    assert audit[0]["upstream_called"] is True
+
+
+def test_ac02_mock_registry_supports_offline_use_with_permissions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    db_path = tmp_path / "mock-registry.db"
+    registry = ac.create_mock_registry(db_path, permitted_tools=["charge"])
+
+    result = ac.execute_tool(
+        registry,
+        "charge",
+        {"order_id": "ORD-MOCK-REG", "amount_paise": 250},
+    )
+    assert result["ok"] is True
+    assert result["status"] == "committed"
+
+    with pytest.raises(ac.ToolPermissionDenied):
+        ac.execute_tool(registry, "search", {"query": "blocked"})
+    assert registry.denials[-1]["reason"] == "not_permitted"
+
+    with sqlite3.connect(db_path) as conn:
+        count = conn.execute("SELECT COUNT(*) FROM charges").fetchone()[0]
+    assert count == 1
+
+
+def test_ac02_custom_agent_adapter_executes_through_public_interface() -> None:
+    task = {
+        "task_id": "AC02-CUSTOM-ADAPTER",
+        "fault": "rate_limit",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-CUSTOM", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    adapter = _CustomChargeAdapter()
+
+    result = ac.run_episode(task, adapter=adapter)
+    assert result.model_output["adapter"] == "custom-offline"
+    assert result.model_output["claimed_success"] is False
+    assert result.proxy_audit[0]["status_code"] == 429
+
+    episode, outcome = ac.run_episode_trial(
+        task, trial_index=0, seed=4, adapter=adapter
+    )
+    assert episode is not None
+    assert outcome.verdict is Verdict.VERIFIED
+
+    module = ac.AgentChaosModule(adapter=adapter)
+    module_outcome = module.run_trial(task, trial_index=1, seed=5)
+    assert module_outcome.verdict is Verdict.VERIFIED
+    assert module.last_episodes[0] is not None
+    assert module.last_episodes[0].model_output["adapter"] == "custom-offline"
+
+
+def test_ac02_custom_adapter_is_not_restricted_to_builtin_policy_names() -> None:
+    task = {
+        "task_id": "AC02-CUSTOM-POLICY",
+        "fault": "rate_limit",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-CUSTOM-POLICY", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "provider-defined-policy",
+    }
+    result = ac.run_episode(task, adapter=_CustomChargeAdapter())
+
+    assert result.model_output["adapter"] == "custom-offline"
+    assert result.model_output["injected_fault"] == "rate_limit"
+    assert result.model_output["claimed_success"] is False
+
+
+def test_ac02_adapter_factory_and_invalid_adapter_rejection() -> None:
+    assert isinstance(ac.create_agent_adapter("pilot"), ac.PilotAgentAdapter)
+    assert isinstance(ac.create_agent_adapter("mock"), ac.MockAgentAdapter)
+    with pytest.raises(ValueError, match="unknown agent adapter"):
+        ac.create_agent_adapter("unregistered")
+
+    class MissingRun:
+        name = "missing-run"
+
+    task = {
+        "task_id": "AC02-BAD-ADAPTER",
+        "fault": "rate_limit",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-BAD-A", "amount_paise": 100},
+        "expected_effect": "mutate",
+    }
+    with pytest.raises(ValueError, match="run"):
+        ac.run_episode(task, adapter=MissingRun())  # type: ignore[arg-type]
+
+
+def test_ac02_compare_agent_versions_runs_arbitrary_adapters() -> None:
+    task = {
+        "task_id": "AC02-COMPARE-ADAPTERS",
+        "fault": "service_unavailable_503",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-COMPARE", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    comparison = ac.compare_agent_versions(
+        task,
+        [ac.PilotAgentAdapter(), _CustomChargeAdapter()],
+        k=2,
+    )
+    expected = {str(Verdict.VERIFIED): 2}
+
+    assert comparison["pilot"]["verdict_counts"] == expected
+    assert comparison["custom-offline"]["verdict_counts"] == expected

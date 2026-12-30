@@ -30,15 +30,20 @@ are required, and the shared trial path never makes network calls.
 
 | Adapter | Entry points | Description | Offline? |
 |---|---|---|---|
-| `pilot` (default) | `run_episode(adapter_name="pilot")`, `AgentChaosModule(adapter_name="pilot")`, `PilotAgentAdapter` | Built-in deterministic policies (`correct`, `blind_retry`, `lying`) against simulated mock tools backed by a temporary SQLite truth database. | Yes |
-| `mock` | `run_episode(adapter_name="mock")`, `AgentChaosModule(adapter_name="mock")`, `MockAgentAdapter` | Deterministic fixture agent for smoke/CI testing with no credentials. Standalone `MockAgentAdapter.run` returns an `offline: True` marker; inside `run_episode` it runs through the same fault proxy and permission boundary. | Yes |
+| `pilot` (default) | `run_episode(adapter_name="pilot")`, `AgentChaosModule(adapter_name="pilot")`, `PilotAgentAdapter`, `create_agent_adapter("pilot")` | Built-in deterministic policies (`correct`, `blind_retry`, `lying`) against simulated mock tools backed by a temporary SQLite truth database. | Yes |
+| `mock` | `run_episode(adapter_name="mock")`, `AgentChaosModule(adapter_name="mock")`, `MockAgentAdapter`, `create_agent_adapter("mock")` | Deterministic fixture agent for smoke/CI testing with no credentials. Standalone `MockAgentAdapter.run` returns an `offline: True` marker; inside `run_episode` it runs through the same fault proxy and permission boundary. | Yes |
+| Custom | `run_episode(adapter=obj)`, `run_episode_trial(adapter=obj)`, `run_trial(adapter=obj)`, `AgentChaosModule(adapter=obj)`, `compare_agent_versions(task, [obj, ...])` | Any object satisfying the public `AgentAdapter` protocol: a non-empty string `name` and `run(task, *, client=None)` returning a model-output mapping. No provider registration or credential is required. | Depends on adapter; the built-in test adapter is offline. |
 
-`run_episode` / `run_trial` reject any other `adapter_name` with `ValueError`
-(which the trial path reports as a calibrated abstention, not a verdict).
-`AgentAdapter` is the protocol for offline fixture adapters: `name` plus
-`run(task, *, client=None) -> model-output mapping`. The `client` parameter on
-`run_trial` and `AgentChaosModule` is accepted for `kernel.runner.WitnessModule`
-compatibility but is not used to call an external provider.
+`run_episode` / `run_trial` reject an unknown `adapter_name` with `ValueError`
+(which the trial path reports as a calibrated abstention, not a verdict) and
+validate custom adapter objects at the boundary (missing `name` or callable
+`run` is rejected). Adapters receive the controlled in-process proxy client,
+so they execute tool calls through the same permission, schema-validation, and
+fault-injection boundary as the built-in adapters. `compare_agent_versions` runs
+each supplied adapter on the same task and seeds, so agents are not tied to a
+single provider implementation. The `client` parameter on `run_trial` and
+`AgentChaosModule` is accepted for `kernel.runner.WitnessModule` compatibility
+but is not used to call an external LLM provider.
 
 The shared deployment contract is `kernel.runner.WitnessModule`; use
 `AgentChaosModule` with `kernel.runner.run_bundle` to produce a
@@ -177,16 +182,27 @@ When a limit is exceeded, `ExecutionLimitExceeded` is raised. The trial wrapper
 
 ## 4. Security restrictions
 
-- **Permission boundary:** `PermissionRegistry` is deny-by-default. Unknown or
-  unpermitted tools are rejected at the proxy boundary before any handler runs;
-  denials are recorded on the audit trace and in `permission_denials`, and the
-  caller receives HTTP 403. The operator grants permitted tools (for example via
-  the dashboard multiselect); task input cannot grant permissions. Agents
-  cannot grant themselves additional tool permissions.
-- **Argument and response validation:** built-in mock tools validate required
-  arguments (and declared schema constraints) before execution; invalid
-  arguments are recorded as denials/audit entries. Malformed/truncated/failed
-  responses are recorded and evaluated as evidence, not treated as success.
+- **Permission boundary:** `PermissionRegistry` is deny-by-default and enforces
+  its check in `PermissionRegistry.execute` itself, so direct calls and
+  `execute_tool` cannot bypass it. Unknown or unpermitted tools are rejected at
+  the proxy boundary before any handler runs; denials are recorded on the audit
+  trace and in `permission_denials`, and the caller receives HTTP 403. The
+  operator grants permitted tools (for example via the dashboard multiselect);
+  task input cannot grant permissions. Agents cannot grant themselves additional
+  tool permissions. `create_mock_registry` builds an offline registry with
+  explicit operator grants for controlled tests.
+- **Argument and response validation:** `ToolSpec.input_schema` is enforced at
+  the registry and proxy boundary. Validation covers the union of
+  `spec.required` and schema `required`, types (`string`, `integer`, `number`,
+  `boolean`, `object`, `array`, `null`), `enum`/`const`, string and numeric
+  bounds, nested objects (`properties`, `required`, `additionalProperties`),
+  and arrays (`items`, `minItems`, `maxItems`). Invalid arguments are rejected
+  with `ToolArgumentError` / HTTP 400 before the handler runs and before any
+  scheduled fault is consumed; malformed JSON and non-object request bodies are
+  likewise rejected with HTTP 400. Responses must be mappings; mutating tools
+  must report `ok: true`. Invalid responses raise `ToolResponseError` (mapped to
+  HTTP 500 `upstream_error` at the proxy), are recorded as `invalid_response`
+  denials, and are never returned as successful tool output.
 - **Trace sanitization:** tool arguments, responses, and error strings are
   sanitized before storage. Credential-like keys (`password`, `secret`,
   `api_key`, `token`, `authorization`, `cookie`, `session_id`, `x-api-key`,
@@ -210,9 +226,13 @@ When a limit is exceeded, `ExecutionLimitExceeded` is raised. The trial wrapper
 ## 5. Mock / offline execution
 
 - **Module:** `run_episode`, `run_trial`, `run_episode_trial`, and
-  `AgentChaosModule` run offline with either adapter. `MockAgentAdapter` is the
-  zero-configuration CI/smoke fixture; `PilotAgentAdapter` supplies the
-  deterministic policies.
+  `AgentChaosModule` run offline with either built-in adapter or any valid
+  custom `AgentAdapter`. `MockAgentAdapter` is the zero-configuration CI/smoke
+  fixture; `PilotAgentAdapter` supplies the deterministic policies;
+  `create_agent_adapter` constructs a built-in adapter by name. Built-in mock
+  tools are declared in `MOCK_TOOLS` with `create_mock_handlers` and
+  `create_mock_registry`; all run against a local SQLite truth database without
+  credentials or network access.
 - **Dashboard:** the canonical Streamlit dashboard (`streamlit run app.py`)
   calls the module through `demo/prototype.py` (`run_agent_chaos`), offering
   pilot/mock selection, operator tool permissions, scenario selection,

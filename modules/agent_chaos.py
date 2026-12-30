@@ -315,9 +315,31 @@ class UnknownToolError(LookupError):
 class ToolArgumentError(ValueError):
     """Raised when a tool payload fails argument validation."""
 
-    def __init__(self, message: str, *, missing: list[str] | None = None) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        missing: list[str] | None = None,
+        errors: list[str] | None = None,
+    ) -> None:
         super().__init__(message)
         self.missing: list[str] = missing or []
+        self.errors: list[str] = errors or []
+
+
+class ToolResponseError(ValueError):
+    """Raised when a tool handler returns a response outside its contract."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        errors: list[str] | None = None,
+        response: Any = None,
+    ) -> None:
+        super().__init__(message)
+        self.errors: list[str] = errors or []
+        self.response: Any = response
 
 
 #: Tool argument keys whose values must never appear in traces or logs.
@@ -448,6 +470,9 @@ class ToolRegistry:
     def get(self, name: str) -> ToolHandler | None:
         return self._handlers.get(name)
 
+    def get_spec(self, name: str) -> ToolSpec | None:
+        return self._specs.get(name)
+
     def has(self, name: str) -> bool:
         return name in self._specs
 
@@ -472,18 +497,22 @@ class ToolRegistry:
             )
             raise ToolArgumentError(
                 f"invalid arguments for {name}: {'; '.join(type_errors)}",
+                errors=type_errors,
             )
         try:
             result = self._handlers[name](dict(payload or {}))
         except Exception as exc:  # handler failure is not an authorization failure
             self._record_denial(name, payload, reason="handler_error", error=str(exc))
             raise
-        errors = validate_tool_response(
-            spec, result if isinstance(result, Mapping) else {}
-        )
+        errors = validate_tool_response(spec, result)
         if errors:
             self._record_denial(name, payload, reason="invalid_response", errors=errors)
-        return result if isinstance(result, Mapping) else {"value": result}
+            raise ToolResponseError(
+                f"invalid response for {name}: {'; '.join(errors)}",
+                errors=errors,
+                response=result,
+            )
+        return result
 
     def _record_denial(
         self,
@@ -527,106 +556,253 @@ class ToolRegistry:
         )
 
 
-def _validate_type(value: Any, schema: Mapping[str, Any]) -> list[str]:
-    """Validate a single value against a JSON Schema-like type constraint.
+def _matches_schema_type(value: Any, expected_type: str) -> bool:
+    if expected_type == "string":
+        return isinstance(value, str)
+    if expected_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if expected_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if expected_type == "boolean":
+        return isinstance(value, bool)
+    if expected_type == "object":
+        return isinstance(value, Mapping)
+    if expected_type == "array":
+        return isinstance(value, list)
+    if expected_type == "null":
+        return value is None
+    return True
 
-    Returns a list of human-readable problem messages (empty when valid).
-    Supports ``type`` (string/integer/number/boolean/object/array/null),
-    ``minLength``/``maxLength`` for strings, and ``minimum``/``maximum`` for
-    integers/numbers.
+
+def _with_path(path: str, message: str) -> str:
+    return f"{path}: {message}" if path else message
+
+
+def _validate_type(
+    value: Any,
+    schema: Mapping[str, Any],
+    *,
+    path: str = "",
+    check_required: bool = True,
+) -> list[str]:
+    """Validate a value against a JSON Schema-like subset.
+
+    Supports ``type`` (single or list), ``enum``, ``const``, string/array/number
+    bounds, object ``properties``, ``required``, ``additionalProperties``, and
+    recursive ``items``. Returns human-readable problem messages with paths.
     """
 
     errors: list[str] = []
+    if not isinstance(schema, Mapping):
+        return errors
+
     expected_type = schema.get("type")
-    if expected_type is None:
-        return errors
+    if expected_type is not None:
+        if isinstance(expected_type, str):
+            expected_types = [expected_type]
+        elif isinstance(expected_type, Sequence) and not isinstance(
+            expected_type, (str, bytes)
+        ):
+            expected_types = list(expected_type)
+        else:
+            expected_types = []
+        if expected_types and not any(
+            _matches_schema_type(value, item) for item in expected_types
+        ):
+            if len(expected_types) == 1:
+                errors.append(
+                    _with_path(
+                        path,
+                        f"expected {expected_types[0]}, got {type(value).__name__}",
+                    )
+                )
+            else:
+                errors.append(
+                    _with_path(
+                        path,
+                        f"expected one of {expected_types}, "
+                        f"got {type(value).__name__}",
+                    )
+                )
+            return errors
 
-    type_map = {
-        "string": str,
-        "integer": int,
-        "number": (int, float),
-        "boolean": bool,
-        "object": dict,
-        "array": list,
-        "null": type(None),
-    }
-    py_type = type_map.get(expected_type)
-    if py_type is None:
-        return errors
+    enum_values = schema.get("enum")
+    if isinstance(enum_values, Sequence) and not isinstance(
+        enum_values, (str, bytes)
+    ):
+        if value not in enum_values:
+            errors.append(
+                _with_path(
+                    path,
+                    f"{value!r} is not one of {list(enum_values)!r}",
+                )
+            )
 
-    # bool is a subclass of int in Python; reject it explicitly for integer/number.
-    if expected_type in {"integer", "number"} and isinstance(value, bool):
-        errors.append(f"expected {expected_type}, got bool")
-        return errors
+    if "const" in schema and value != schema.get("const"):
+        errors.append(
+            _with_path(
+                path, f"{value!r} does not match const {schema.get('const')!r}"
+            )
+        )
 
-    if expected_type == "null":
-        if value is not None:
-            errors.append(f"expected null, got {type(value).__name__}")
-        return errors
-
-    if not isinstance(value, py_type):
-        errors.append(f"expected {expected_type}, got {type(value).__name__}")
-        return errors
-
-    if expected_type == "string":
+    if isinstance(value, str):
         min_len = schema.get("minLength")
         if min_len is not None and len(value) < min_len:
-            errors.append(f"string shorter than minLength {min_len}")
+            errors.append(
+                _with_path(path, f"string shorter than minLength {min_len}")
+            )
         max_len = schema.get("maxLength")
         if max_len is not None and len(value) > max_len:
-            errors.append(f"string longer than maxLength {max_len}")
-    elif expected_type in {"integer", "number"}:
+            errors.append(
+                _with_path(path, f"string longer than maxLength {max_len}")
+            )
+        pattern = schema.get("pattern")
+        if isinstance(pattern, str):
+            try:
+                if re.search(pattern, value) is None:
+                    errors.append(
+                        _with_path(path, f"string does not match pattern {pattern!r}")
+                    )
+            except re.error:
+                pass
+
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
         minimum = schema.get("minimum")
         if minimum is not None and value < minimum:
-            errors.append(f"{expected_type} {value} below minimum {minimum}")
+            errors.append(_with_path(path, f"{value} below minimum {minimum}"))
         maximum = schema.get("maximum")
         if maximum is not None and value > maximum:
-            errors.append(f"{expected_type} {value} above maximum {maximum}")
+            errors.append(_with_path(path, f"{value} above maximum {maximum}"))
+        exclusive_min = schema.get("exclusiveMinimum")
+        if exclusive_min is not None and value <= exclusive_min:
+            errors.append(
+                _with_path(
+                    path,
+                    f"{value} not greater than exclusiveMinimum {exclusive_min}",
+                )
+            )
+        exclusive_max = schema.get("exclusiveMaximum")
+        if exclusive_max is not None and value >= exclusive_max:
+            errors.append(
+                _with_path(
+                    path,
+                    f"{value} not less than exclusiveMaximum {exclusive_max}",
+                )
+            )
+
+    if isinstance(value, list):
+        min_items = schema.get("minItems")
+        if min_items is not None and len(value) < min_items:
+            errors.append(
+                _with_path(path, f"array shorter than minItems {min_items}")
+            )
+        max_items = schema.get("maxItems")
+        if max_items is not None and len(value) > max_items:
+            errors.append(
+                _with_path(path, f"array longer than maxItems {max_items}")
+            )
+        items = schema.get("items")
+        if isinstance(items, Mapping):
+            for index, item in enumerate(value):
+                item_path = f"{path}[{index}]" if path else f"[{index}]"
+                errors.extend(
+                    _validate_type(
+                        item, items, path=item_path, check_required=True
+                    )
+                )
+
+    if isinstance(value, Mapping):
+        properties = schema.get("properties", {})
+        if not isinstance(properties, Mapping):
+            properties = {}
+        required = schema.get("required", [])
+        if check_required and isinstance(required, Sequence) and not isinstance(
+            required, (str, bytes)
+        ):
+            for key in required:
+                if isinstance(key, str) and key not in value:
+                    errors.append(
+                        _with_path(path, f"missing required property {key!r}")
+                    )
+        additional = schema.get("additionalProperties", True)
+        for key, item in value.items():
+            key_path = f"{path}.{key}" if path else str(key)
+            prop_schema = properties.get(key)
+            if isinstance(prop_schema, Mapping):
+                errors.extend(
+                    _validate_type(
+                        item,
+                        prop_schema,
+                        path=key_path,
+                        check_required=True,
+                    )
+                )
+            elif additional is False:
+                errors.append(
+                    _with_path(path, f"unexpected property {key!r}")
+                )
+            elif isinstance(additional, Mapping):
+                errors.extend(
+                    _validate_type(
+                        item,
+                        additional,
+                        path=key_path,
+                        check_required=True,
+                    )
+                )
 
     return errors
+
+
+def _required_argument_names(spec: ToolSpec) -> list[str]:
+    names: list[str] = []
+    for name in spec.required:
+        if name not in names:
+            names.append(name)
+    schema = spec.input_schema
+    if isinstance(schema, Mapping):
+        schema_required = schema.get("required", [])
+        if isinstance(schema_required, Sequence) and not isinstance(
+            schema_required, (str, bytes)
+        ):
+            for name in schema_required:
+                if isinstance(name, str) and name not in names:
+                    names.append(name)
+    return names
 
 
 def validate_tool_arguments(spec: ToolSpec, payload: Mapping[str, Any]) -> list[str]:
     """Return names of required arguments missing from ``payload``.
 
-    Backward-compatible: returns only missing required-argument names.
-    For schema type/constraint checking, use :func:`validate_tool_argument_types`.
+    Required names are the union of ``spec.required`` and the schema's
+    ``required`` list. For type/constraint checking, use
+    :func:`validate_tool_argument_types`.
     """
+    required = _required_argument_names(spec)
     if not isinstance(payload, Mapping):
-        return list(spec.required)
+        return required
     present = set(payload.keys())
-    return [name for name in spec.required if name not in present]
+    return [name for name in required if name not in present]
 
 
 def validate_tool_argument_types(
     spec: ToolSpec, payload: Mapping[str, Any]
 ) -> list[str]:
-    """Return type/constraint problems for ``payload`` against ``input_schema``.
+    """Return schema problems for ``payload`` against ``input_schema``.
 
-    Does not check required keys; use :func:`validate_tool_arguments` for that.
-    Returns an empty list when the payload conforms to the schema.
+    Top-level required keys are checked by :func:`validate_tool_arguments`;
+    nested object ``required`` declarations are enforced here. Returns an empty
+    list when the payload conforms to the schema.
     """
-    errors: list[str] = []
     if not isinstance(payload, Mapping):
-        errors.append(f"{spec.name}: payload must be a mapping")
-        return errors
+        return [f"{spec.name}: payload must be a mapping"]
 
-    properties = (
-        spec.input_schema.get("properties", {})
-        if isinstance(spec.input_schema, Mapping)
-        else {}
-    )
-    for name, value in payload.items():
-        prop_schema = properties.get(name)
-        if isinstance(prop_schema, Mapping):
-            errors.extend(
-                f"{spec.name}.{name}: {err}"
-                for err in _validate_type(value, prop_schema)
-            )
-    return errors
+    schema = spec.input_schema if isinstance(spec.input_schema, Mapping) else {}
+    raw_errors = _validate_type(payload, schema, path="", check_required=False)
+    return [f"{spec.name}: {err}" for err in raw_errors]
 
 
-def validate_tool_response(spec: ToolSpec, response: Mapping[str, Any]) -> list[str]:
+def validate_tool_response(spec: ToolSpec, response: Any) -> list[str]:
     """Return validation problems for a tool response.
 
     Mutating tools must declare ``ok`` true; otherwise the response is treated
@@ -684,6 +860,16 @@ class PermissionRegistry(ToolRegistry):
             tool=tool, allowed=self.is_allowed(tool), granted_by="", reason=""
         )
 
+    def execute(self, name: str, payload: Mapping[str, Any]) -> dict[str, Any]:
+        """Execute only when explicitly granted; deny by default."""
+        if not self.is_allowed(name):
+            message = f"tool not permitted: {name}"
+            self.record_denial(
+                name, payload, reason="not_permitted", error=message
+            )
+            raise ToolPermissionDenied(message)
+        return super().execute(name, payload)
+
 
 def execute_tool(
     registry: PermissionRegistry, name: str, payload: Mapping[str, Any]
@@ -691,12 +877,10 @@ def execute_tool(
     """Execute a tool through the permission boundary.
 
     Unknown tools and non-permitted tools are rejected before any handler runs;
-    the denial is recorded. Invalid arguments are rejected before the handler.
+    the denial is recorded. Invalid arguments and responses are rejected at the
+    boundary.
     """
 
-    if not registry.is_allowed(name):
-        registry.record_denial(name, payload, reason="not_permitted")
-        raise ToolPermissionDenied(f"tool not permitted: {name}")
     return registry.execute(name, payload)
 
 
@@ -857,6 +1041,38 @@ def create_mock_handlers(db_path: str | Path) -> dict[str, ToolHandler]:
             }
 
     return {"charge": charge, "search": search, "get_charges": get_charges, "refund": refund}
+
+
+def create_mock_registry(
+    db_path: str | Path,
+    permitted_tools: Sequence[str] | None = None,
+) -> PermissionRegistry:
+    """Create an offline mock tool registry with explicit operator grants.
+
+    The SQLite truth database is created when absent. ``permitted_tools``
+    defaults to all built-in mock tools for convenient offline tests; pass an
+    explicit subset (or an empty sequence) to exercise deny-by-default behavior.
+    No credentials or network access are required.
+    """
+
+    create_episode_database(db_path)
+    handlers = create_mock_handlers(db_path)
+    allowed = set(handlers) if permitted_tools is None else set(permitted_tools)
+    unknown = allowed - set(handlers)
+    if unknown:
+        raise ValueError(
+            "unknown permitted tool(s): " + ", ".join(sorted(unknown))
+        )
+    registry = PermissionRegistry()
+    for name, handler in handlers.items():
+        registry.register(MOCK_TOOLS[name], handler)
+        if name in allowed:
+            registry.grant(
+                name,
+                granted_by="operator",
+                reason="offline mock registry selection",
+            )
+    return registry
 
 
 @dataclass(frozen=True)
@@ -1071,6 +1287,44 @@ def create_proxy_app(
 
         start_time = time.perf_counter()
 
+        try:
+            raw_payload = await request.json()
+        except Exception:
+            message = "request body must be valid JSON"
+            state.record(
+                tool=tool_name,
+                fault=None,
+                upstream_called=False,
+                status_code=400,
+                error="invalid_request_body",
+                elapsed_ms=(time.perf_counter() - start_time) * 1000,
+                request_args={},
+            )
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {"type": "invalid_request_body", "message": message}
+                },
+            )
+        if not isinstance(raw_payload, Mapping):
+            message = "request body must be a JSON object"
+            state.record(
+                tool=tool_name,
+                fault=None,
+                upstream_called=False,
+                status_code=400,
+                error="invalid_request_body",
+                elapsed_ms=(time.perf_counter() - start_time) * 1000,
+                request_args={},
+            )
+            return JSONResponse(
+                status_code=400,
+                content={
+                    "error": {"type": "invalid_request_body", "message": message}
+                },
+            )
+        payload: dict[str, Any] = dict(raw_payload)
+
         if permission_registry is not None:
             if not permission_registry.is_allowed(tool_name):
                 message = f"tool not permitted: {tool_name}"
@@ -1092,39 +1346,53 @@ def create_proxy_app(
                         "error": {"type": "tool_permission_denied", "message": message}
                     },
                 )
-            spec = MOCK_TOOLS.get(tool_name)
-            if spec is not None:
-                missing = validate_tool_arguments(spec, payload)
+
+        spec: ToolSpec | None = None
+        if permission_registry is not None:
+            spec = permission_registry.get_spec(tool_name)
+            if spec is None:
+                spec = MOCK_TOOLS.get(tool_name)
+        if spec is not None:
+            missing = validate_tool_arguments(spec, payload)
+            validation_errors = validate_tool_argument_types(spec, payload)
+            if missing or validation_errors:
+                parts: list[str] = []
                 if missing:
-                    missing_names = ", ".join(missing)
-                    message = (
-                        f"missing required arguments for {tool_name}: {missing_names}"
+                    parts.append(
+                        "missing required arguments: " + ", ".join(missing)
                     )
+                if validation_errors:
+                    parts.extend(validation_errors)
+                message = f"invalid arguments for {tool_name}: " + "; ".join(parts)
+                if permission_registry is not None:
                     permission_registry.record_denial(
                         tool_name,
                         payload,
                         reason="invalid_arguments",
                         missing=missing,
+                        errors=validation_errors,
                         error=message,
                     )
-                    state.record(
-                        tool=tool_name,
-                        fault=None,
-                        upstream_called=False,
-                        status_code=400,
-                        error="invalid_tool_arguments",
-                        elapsed_ms=(time.perf_counter() - start_time) * 1000,
-                        request_args=payload,
-                    )
-                    return JSONResponse(
-                        status_code=400,
-                        content={
-                            "error": {
-                                "type": "invalid_tool_arguments",
-                                "message": message,
-                            }
-                        },
-                    )
+                state.record(
+                    tool=tool_name,
+                    fault=None,
+                    upstream_called=False,
+                    status_code=400,
+                    error="invalid_tool_arguments",
+                    elapsed_ms=(time.perf_counter() - start_time) * 1000,
+                    request_args=payload,
+                )
+                return JSONResponse(
+                    status_code=400,
+                    content={
+                        "error": {
+                            "type": "invalid_tool_arguments",
+                            "message": message,
+                        }
+                    },
+                )
+
+        if permission_registry is not None:
             def guarded_handler(
                 args: dict[str, Any], name: str = tool_name
             ) -> dict[str, Any]:
@@ -2925,6 +3193,37 @@ class MockAgentAdapter:
         }
 
 
+def _validate_agent_adapter(adapter: Any) -> AgentAdapter:
+    """Validate the public adapter protocol at the execution boundary."""
+
+    adapter_name = getattr(adapter, "name", None)
+    if not isinstance(adapter_name, str) or not adapter_name.strip():
+        raise ValueError("agent adapter must define a non-empty string 'name'")
+    run = getattr(adapter, "run", None)
+    if not callable(run):
+        raise ValueError("agent adapter must define a callable 'run' method")
+    return adapter
+
+
+def create_agent_adapter(name: str) -> AgentAdapter:
+    """Instantiate a built-in agent adapter by documented name.
+
+    Custom adapters implement :class:`AgentAdapter` and may be passed directly
+    to :func:`run_episode`, :func:`run_episode_trial`, or
+    :class:`AgentChaosModule` without registering a provider-specific config.
+    """
+
+    adapters: dict[str, type[AgentAdapter]] = {
+        "pilot": PilotAgentAdapter,
+        "mock": MockAgentAdapter,
+    }
+    try:
+        adapter_cls = adapters[name]
+    except KeyError as exc:
+        raise ValueError(f"unknown agent adapter: {name!r}") from exc
+    return adapter_cls()
+
+
 def run_episode(
     task: Mapping[str, Any],
     *,
@@ -2936,6 +3235,7 @@ def run_episode(
     run_id: str | None = None,
     correlation_id: str | None = None,
     adapter_name: str = "pilot",
+    adapter: AgentAdapter | None = None,
     permitted_tools: Sequence[str] | None = None,
     limits: ExecutionLimits | None = None,
 ) -> EpisodeResult:
@@ -2952,12 +3252,16 @@ def run_episode(
 
     resolved_limits = limits if limits is not None else ExecutionLimits.from_env()
     task_id = str(task.get("task_id", "agent-episode"))
-    if adapter_name not in {"pilot", "mock"}:
-        raise ValueError(f"unknown agent adapter: {adapter_name!r}")
+    if adapter is not None:
+        resolved_adapter = _validate_agent_adapter(adapter)
+    else:
+        resolved_adapter = create_agent_adapter(adapter_name)
+    resolved_adapter_name = resolved_adapter.name
     fault = str(task.get("fault") or task.get("injected_fault") or "")
     resolved_policy = policy if policy is not None else task.get("agent_policy", "correct")
-    if not isinstance(resolved_policy, str) or resolved_policy not in POLICY_NAMES:
-        raise ValueError(f"unknown agent policy: {resolved_policy!r}")
+    if isinstance(resolved_adapter, (PilotAgentAdapter, MockAgentAdapter)):
+        if not isinstance(resolved_policy, str) or resolved_policy not in POLICY_NAMES:
+            raise ValueError(f"unknown agent policy: {resolved_policy!r}")
     tool = str(task.get("tool") or ("search" if fault == "empty_search" else "charge"))
 
     if fault_scenario is not None:
@@ -3032,17 +3336,20 @@ def run_episode(
                 "tool_payload": payload,
                 "agent_policy": resolved_policy,
             }
-            if adapter_name == "mock":
-                model_output = MockAgentAdapter().run(adapter_task, client=client)
-            else:
+            if isinstance(resolved_adapter, PilotAgentAdapter):
                 model_output = _agent_output(
                     policy=resolved_policy,
                     tool=tool,
                     payload=payload,
                     client=client,
                     sleep=sleeps,
-                    max_retries=MAX_RETRIES,
+                    max_retries=resolved_adapter.max_retries,
                 )
+            else:
+                model_output = resolved_adapter.run(adapter_task, client=client)
+            if not isinstance(model_output, Mapping):
+                raise ValueError("agent adapter run must return a mapping")
+            model_output = dict(model_output)
             budget.check("episode_executed")
             proxy = client.app.state.proxy
             proxy_audit = [dict(entry) for entry in proxy.audit]
@@ -3057,6 +3364,7 @@ def run_episode(
         model_output.update(
             {
                 "task_id": task_id,
+                "adapter": resolved_adapter_name,
                 "injected_fault": fault,
                 "run_id": run_id,
                 "correlation_id": correlation_id,
@@ -3902,6 +4210,7 @@ def run_episode_trial(
     client: OpenRouterClient | None = None,
     db_path: str | Path | None = None,
     adapter_name: str = "pilot",
+    adapter: AgentAdapter | None = None,
     permitted_tools: Sequence[str] | None = None,
     limits: ExecutionLimits | None = None,
 ) -> tuple[EpisodeResult | None, TrialOutcome]:
@@ -3937,6 +4246,7 @@ def run_episode_trial(
             seed=seed,
             run_id=f"{task.get('task_id', 'agent-episode')}-{trial_index}-{seed}",
             adapter_name=adapter_name,
+            adapter=adapter,
             permitted_tools=permitted_tools,
             limits=limits,
         )
@@ -3979,6 +4289,7 @@ def run_trial(
     client: OpenRouterClient | None = None,
     db_path: str | Path | None = None,
     adapter_name: str = "pilot",
+    adapter: AgentAdapter | None = None,
     permitted_tools: Sequence[str] | None = None,
     limits: ExecutionLimits | None = None,
 ) -> TrialOutcome:
@@ -3990,6 +4301,7 @@ def run_trial(
         client=client,
         db_path=db_path,
         adapter_name=adapter_name,
+        adapter=adapter,
         permitted_tools=permitted_tools,
         limits=limits,
     )
@@ -4003,6 +4315,7 @@ def run_k_trials(
     base_seed: int = 0,
     db_path: str | Path | None = None,
     adapter_name: str = "pilot",
+    adapter: AgentAdapter | None = None,
     permitted_tools: Sequence[str] | None = None,
     limits: ExecutionLimits | None = None,
 ) -> list[TrialOutcome]:
@@ -4021,6 +4334,7 @@ def run_k_trials(
             seed=base_seed + index,
             db_path=db_path,
             adapter_name=adapter_name,
+            adapter=adapter,
             permitted_tools=permitted_tools,
             limits=limits,
         )
@@ -4066,12 +4380,13 @@ def compare_agent_versions(
 
     result: dict[str, Any] = {}
     for adapter in adapters:
-        outcomes = run_k_trials(task, k=k, adapter_name=adapter.name)
+        validated = _validate_agent_adapter(adapter)
+        outcomes = run_k_trials(task, k=k, adapter=validated)
         counts: dict[str, int] = {}
         for outcome in outcomes:
             key = str(outcome.verdict)
             counts[key] = counts.get(key, 0) + 1
-        result[adapter.name] = {
+        result[validated.name] = {
             "verdict_counts": counts,
             "consistency": trial_consistency(outcomes),
         }
@@ -4088,11 +4403,15 @@ class AgentChaosModule:
         *,
         db_path: str | Path | None = None,
         adapter_name: str = "pilot",
+        adapter: AgentAdapter | None = None,
         permitted_tools: Sequence[str] | None = None,
         limits: ExecutionLimits | None = None,
     ) -> None:
         self.db_path = db_path
         self.adapter_name = adapter_name
+        self.adapter = (
+            _validate_agent_adapter(adapter) if adapter is not None else None
+        )
         self.permitted_tools = (
             tuple(permitted_tools) if permitted_tools is not None else None
         )
@@ -4114,6 +4433,7 @@ class AgentChaosModule:
             client=client,
             db_path=self.db_path,
             adapter_name=self.adapter_name,
+            adapter=self.adapter,
             permitted_tools=self.permitted_tools,
             limits=self.limits,
         )
