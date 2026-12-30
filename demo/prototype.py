@@ -455,6 +455,18 @@ def run_agent_chaos(
     )
 
 
+def _claim_witness_masked_preview(task: Mapping[str, Any], *, salt: str | None = None) -> str:
+    """Return masked preview of a Claim Witness task's prompt. Fail-closed: if PII salt
+    is unavailable, shows "[PII masking unavailable]"."""
+    try:
+        return masked_text(task.get("prompt", ""), salt=salt)
+    except PIISaltError:
+        return "[PII masking unavailable]"
+    except Exception:
+        # Unexpected error — still fail-closed, do not render raw text
+        return "[PII masking unavailable]"
+
+
 def run_claim_witness(
     task: Mapping[str, Any],
     *,
