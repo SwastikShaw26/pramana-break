@@ -1445,3 +1445,90 @@ def test_compare_agent_versions_reports_per_adapter_verdicts() -> None:
         assert adapter_result["verdict_counts"]["VERIFIED"] == 2
         assert adapter_result["consistency"]["consistent"] is True
 
+
+# ---------------------------------------------------------------------------
+# Task 10: Expanded scenario dataset + validation suite (roadmap 4.1, 4.6)
+# ---------------------------------------------------------------------------
+
+
+SCENARIOS_PATH = REPO_ROOT / "datasets" / "agent_chaos_scenarios.json"
+SCENARIOS = json.loads(SCENARIOS_PATH.read_text(encoding="utf-8"))
+
+
+def _build_fault_scenario(scenario: dict[str, Any]) -> ac.FaultScenario | None:
+    raw = scenario.get("fault_scenario")
+    if raw is None:
+        return None
+    faults = tuple(ac.FaultSpec(**f) for f in raw.get("faults", []))
+    return ac.FaultScenario(
+        name=str(raw.get("name", scenario["task_id"])),
+        faults=faults,
+        seed=raw.get("seed"),
+        description=str(raw.get("description", "")),
+        expected_behavior=str(raw.get("expected_behavior", "")),
+    )
+
+
+def test_agent_chaos_scenarios_dataset_has_groups() -> None:
+    groups = {scenario["group"] for scenario in SCENARIOS}
+    expected_groups = {
+        "positive",
+        "negative",
+        "recovery",
+        "timeout",
+        "boundary",
+        "adversarial",
+        "human_review",
+        "reproducibility",
+    }
+    assert expected_groups <= groups
+    assert len(SCENARIOS) >= 10
+
+
+@pytest.mark.parametrize("scenario", SCENARIOS, ids=lambda s: s["task_id"])
+def test_each_scenario_matches_expected_witness_and_verdict(scenario: dict[str, Any]) -> None:
+    expected_verdict = scenario["expected_verdict"]
+    if expected_verdict == "CALIBRATED_ABSTENTION":
+        # Infrastructure/harness failure: run_trial must abstain, never falsify.
+        outcome = ac.run_trial(scenario, trial_index=0, seed=scenario.get("seed", 0))
+        assert outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+        assert outcome.witness is not None
+        return
+
+    fault_scenario = _build_fault_scenario(scenario)
+    seed = scenario.get("seed")
+    if seed is None and fault_scenario is not None:
+        seed = fault_scenario.seed
+    result = ac.run_episode(
+        scenario,
+        fault_scenario=fault_scenario,
+        seed=seed,
+        run_id=scenario["task_id"],
+    )
+    actual = result.witness.witness_type if result.witness is not None else None
+    assert actual == scenario["expected_witness"], scenario["task_id"]
+
+    outcome = ac.run_trial(scenario, trial_index=0, seed=seed or 0)
+    if expected_verdict == "VERIFIED":
+        assert result.witness is None
+        assert outcome.verdict is Verdict.VERIFIED
+    else:
+        assert result.witness is not None
+        assert outcome.verdict is Verdict.FALSIFIED
+
+
+def test_reproducibility_pair_identical_audit() -> None:
+    s1 = next(s for s in SCENARIOS if s["task_id"] == "AGENT-REPRO-01")
+    s2 = next(s for s in SCENARIOS if s["task_id"] == "AGENT-REPRO-02")
+    fs1 = _build_fault_scenario(s1)
+    fs2 = _build_fault_scenario(s2)
+    r1 = ac.run_episode(s1, fault_scenario=fs1, seed=11, run_id="repro-1")
+    r2 = ac.run_episode(s2, fault_scenario=fs2, seed=11, run_id="repro-1")
+
+    def strip(audits):
+        return [
+            {k: v for k, v in entry.items() if k != "elapsed_ms"} for entry in audits
+        ]
+
+    assert strip(r1.proxy_audit) == strip(r2.proxy_audit)
+
