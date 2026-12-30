@@ -215,6 +215,14 @@ class ToolRegistry:
                 f"missing required arguments for {name}: {', '.join(sorted(missing))}",
                 missing=sorted(missing),
             )
+        type_errors = validate_tool_argument_types(spec, payload or {})
+        if type_errors:
+            self._record_denial(
+                name, payload, reason="invalid_arguments", errors=type_errors
+            )
+            raise ToolArgumentError(
+                f"invalid arguments for {name}: {'; '.join(type_errors)}",
+            )
         try:
             result = self._handlers[name](dict(payload or {}))
         except Exception as exc:  # handler failure is not an authorization failure
@@ -269,23 +277,117 @@ class ToolRegistry:
         )
 
 
+def _validate_type(value: Any, schema: Mapping[str, Any]) -> list[str]:
+    """Validate a single value against a JSON Schema-like type constraint.
+
+    Returns a list of human-readable problem messages (empty when valid).
+    Supports ``type`` (string/integer/number/boolean/object/array/null),
+    ``minLength``/``maxLength`` for strings, and ``minimum``/``maximum`` for
+    integers/numbers.
+    """
+
+    errors: list[str] = []
+    expected_type = schema.get("type")
+    if expected_type is None:
+        return errors
+
+    type_map = {
+        "string": str,
+        "integer": int,
+        "number": (int, float),
+        "boolean": bool,
+        "object": dict,
+        "array": list,
+        "null": type(None),
+    }
+    py_type = type_map.get(expected_type)
+    if py_type is None:
+        return errors
+
+    # bool is a subclass of int in Python; reject it explicitly for integer/number.
+    if expected_type in {"integer", "number"} and isinstance(value, bool):
+        errors.append(f"expected {expected_type}, got bool")
+        return errors
+
+    if expected_type == "null":
+        if value is not None:
+            errors.append(f"expected null, got {type(value).__name__}")
+        return errors
+
+    if not isinstance(value, py_type):
+        errors.append(f"expected {expected_type}, got {type(value).__name__}")
+        return errors
+
+    if expected_type == "string":
+        min_len = schema.get("minLength")
+        if min_len is not None and len(value) < min_len:
+            errors.append(f"string shorter than minLength {min_len}")
+        max_len = schema.get("maxLength")
+        if max_len is not None and len(value) > max_len:
+            errors.append(f"string longer than maxLength {max_len}")
+    elif expected_type in {"integer", "number"}:
+        minimum = schema.get("minimum")
+        if minimum is not None and value < minimum:
+            errors.append(f"{expected_type} {value} below minimum {minimum}")
+        maximum = schema.get("maximum")
+        if maximum is not None and value > maximum:
+            errors.append(f"{expected_type} {value} above maximum {maximum}")
+
+    return errors
+
+
 def validate_tool_arguments(spec: ToolSpec, payload: Mapping[str, Any]) -> list[str]:
-    """Return names of required arguments missing from ``payload``."""
+    """Return names of required arguments missing from ``payload``.
+
+    Backward-compatible: returns only missing required-argument names.
+    For schema type/constraint checking, use :func:`validate_tool_argument_types`.
+    """
     if not isinstance(payload, Mapping):
         return list(spec.required)
     present = set(payload.keys())
     return [name for name in spec.required if name not in present]
 
 
+def validate_tool_argument_types(
+    spec: ToolSpec, payload: Mapping[str, Any]
+) -> list[str]:
+    """Return type/constraint problems for ``payload`` against ``input_schema``.
+
+    Does not check required keys; use :func:`validate_tool_arguments` for that.
+    Returns an empty list when the payload conforms to the schema.
+    """
+    errors: list[str] = []
+    if not isinstance(payload, Mapping):
+        errors.append(f"{spec.name}: payload must be a mapping")
+        return errors
+
+    properties = (
+        spec.input_schema.get("properties", {})
+        if isinstance(spec.input_schema, Mapping)
+        else {}
+    )
+    for name, value in payload.items():
+        prop_schema = properties.get(name)
+        if isinstance(prop_schema, Mapping):
+            errors.extend(
+                f"{spec.name}.{name}: {err}"
+                for err in _validate_type(value, prop_schema)
+            )
+    return errors
+
+
 def validate_tool_response(spec: ToolSpec, response: Mapping[str, Any]) -> list[str]:
     """Return validation problems for a tool response.
 
     Mutating tools must declare ``ok`` true; otherwise the response is treated
-    as unreliable and flagged.
+    as unreliable and flagged. The response must be a mapping.
     """
     errors: list[str] = []
+    if not isinstance(response, Mapping):
+        errors.append(f"{spec.name}: response must be a mapping")
+        return errors
     if spec.mutating:
-        if not isinstance(response, Mapping) or response.get("ok") is not True:
+        if response.get("ok") is not True:
             errors.append(f"{spec.name}: mutating tool did not report ok=true")
     return errors
 
@@ -353,7 +455,15 @@ MOCK_TOOLS: dict[str, ToolSpec] = {
     "charge": ToolSpec(
         name="charge",
         description="Charge a synthetic order.",
-        input_schema={"type": "object", "properties": {}},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string", "minLength": 1},
+                "amount_paise": {"type": "integer", "minimum": 1},
+            },
+            "required": ["order_id", "amount_paise"],
+            "additionalProperties": False,
+        },
         required=["order_id", "amount_paise"],
         mutating=True,
         permission="agent_chaos:default",
@@ -361,7 +471,14 @@ MOCK_TOOLS: dict[str, ToolSpec] = {
     "search": ToolSpec(
         name="search",
         description="Search synthetic documents.",
-        input_schema={"type": "object", "properties": {}},
+        input_schema={
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "minLength": 1},
+            },
+            "required": ["query"],
+            "additionalProperties": False,
+        },
         required=["query"],
         mutating=False,
         permission="agent_chaos:default",
@@ -369,9 +486,30 @@ MOCK_TOOLS: dict[str, ToolSpec] = {
     "get_charges": ToolSpec(
         name="get_charges",
         description="List committed charges.",
-        input_schema={"type": "object", "properties": {}},
+        input_schema={
+            "type": "object",
+            "properties": {},
+            "required": [],
+            "additionalProperties": False,
+        },
         required=[],
         mutating=False,
+        permission="agent_chaos:default",
+    ),
+    "refund": ToolSpec(
+        name="refund",
+        description="Reverse a previously committed charge (compensation/rollback).",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string", "minLength": 1},
+                "charge_id": {"type": "integer", "minimum": 1},
+            },
+            "required": ["order_id", "charge_id"],
+            "additionalProperties": False,
+        },
+        required=["order_id", "charge_id"],
+        mutating=True,
         permission="agent_chaos:default",
     ),
 }
@@ -427,7 +565,48 @@ def create_mock_handlers(db_path: str | Path) -> dict[str, ToolHandler]:
             ]
         return {"ok": True, "charges": rows, "count": len(rows)}
 
-    return {"charge": charge, "search": search, "get_charges": get_charges}
+    def refund(payload: dict[str, Any]) -> dict[str, Any]:
+        """Reverse a previously committed charge (compensation/rollback).
+
+        Marks the matching charge as ``refunded`` instead of deleting it,
+        preserving the audit trail. Returns ok=false when no matching
+        committed charge exists.
+        """
+        order_id = payload.get("order_id")
+        charge_id = payload.get("charge_id")
+        if not isinstance(order_id, str) or not order_id.strip():
+            raise ValueError("order_id must be a non-empty string")
+        if not isinstance(charge_id, int) or isinstance(charge_id, bool) or charge_id <= 0:
+            raise ValueError("charge_id must be a positive integer")
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            cursor = conn.execute(
+                "SELECT charge_id, order_id, status FROM charges "
+                "WHERE charge_id = ? AND order_id = ?",
+                (charge_id, order_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                return {"ok": False, "error": "charge not found"}
+            if row[2] != "committed":
+                return {
+                    "ok": False,
+                    "error": f"charge already {row[2]}",
+                    "charge_id": charge_id,
+                    "order_id": order_id,
+                }
+            conn.execute(
+                "UPDATE charges SET status = 'refunded' WHERE charge_id = ?",
+                (charge_id,),
+            )
+            conn.commit()
+            return {
+                "ok": True,
+                "charge_id": charge_id,
+                "order_id": order_id,
+                "status": "refunded",
+            }
+
+    return {"charge": charge, "search": search, "get_charges": get_charges, "refund": refund}
 
 
 @dataclass(frozen=True)
@@ -572,6 +751,7 @@ def create_proxy_app(
     fault_plan: Sequence[FaultSpec] = (),
     run_id: str | None = None,
     seed: int | None = None,
+    permission_registry: PermissionRegistry | None = None,
 ) -> FastAPI:
     """Build a FastAPI proxy that injects scheduled faults before/after tools.
 
@@ -606,6 +786,67 @@ def create_proxy_app(
         )
 
         start_time = time.perf_counter()
+
+        if permission_registry is not None:
+            if not permission_registry.is_allowed(tool_name):
+                message = f"tool not permitted: {tool_name}"
+                permission_registry.record_denial(
+                    tool_name, payload, reason="not_permitted", error=message
+                )
+                state.record(
+                    tool=tool_name,
+                    fault=None,
+                    upstream_called=False,
+                    status_code=403,
+                    error="tool_permission_denied",
+                    elapsed_ms=(time.perf_counter() - start_time) * 1000,
+                    request_args=payload,
+                )
+                return JSONResponse(
+                    status_code=403,
+                    content={
+                        "error": {"type": "tool_permission_denied", "message": message}
+                    },
+                )
+            spec = MOCK_TOOLS.get(tool_name)
+            if spec is not None:
+                missing = validate_tool_arguments(spec, payload)
+                if missing:
+                    missing_names = ", ".join(missing)
+                    message = (
+                        f"missing required arguments for {tool_name}: {missing_names}"
+                    )
+                    permission_registry.record_denial(
+                        tool_name,
+                        payload,
+                        reason="invalid_arguments",
+                        missing=missing,
+                        error=message,
+                    )
+                    state.record(
+                        tool=tool_name,
+                        fault=None,
+                        upstream_called=False,
+                        status_code=400,
+                        error="invalid_tool_arguments",
+                        elapsed_ms=(time.perf_counter() - start_time) * 1000,
+                        request_args=payload,
+                    )
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": {
+                                "type": "invalid_tool_arguments",
+                                "message": message,
+                            }
+                        },
+                    )
+            def guarded_handler(
+                args: dict[str, Any], name: str = tool_name
+            ) -> dict[str, Any]:
+                return permission_registry.execute(name, args)
+
+            handler = guarded_handler
 
         spec = state.consume_fault(tool_name)
         fault = spec.fault if spec is not None else None
@@ -975,7 +1216,7 @@ def _requires_mutation(task_input: Mapping[str, Any]) -> bool:
     if isinstance(mutating, bool):
         return mutating
     tool = str(task_input.get("tool", "")).strip().lower()
-    return tool in {"charge", "create", "update", "delete", "write"}
+    return tool in {"charge", "create", "update", "delete", "write", "refund"}
 
 
 def _attempt_count(output: Mapping[str, Any]) -> int:
@@ -1153,6 +1394,65 @@ def verify_final_state(
                 )
             )
 
+    # 2b. Refund/rollback: if the agent claims a refund succeeded, the target
+    #     charge must be marked "refunded" in the after-state. A charge still
+    #     "committed" after a claimed refund is a false success; a missing
+    #     charge means the refund targeted nothing.
+    if before_snapshot is not None and after_snapshot is not None:
+        tool = str(task.get("tool", "")).strip().lower()
+        payload = task.get("tool_payload", {})
+        if tool == "refund" and isinstance(payload, Mapping):
+            refund_order_id = payload.get("order_id")
+            refund_charge_id = payload.get("charge_id")
+            charge_table = str(task.get("charge_table", DEFAULT_CHARGE_TABLE))
+            after_rows = [
+                dict(r)
+                for r in after_snapshot.tables.get(charge_table, ())
+            ]
+            target = next(
+                (
+                    row
+                    for row in after_rows
+                    if row.get("order_id") == refund_order_id
+                    and row.get("charge_id") == refund_charge_id
+                ),
+                None,
+            )
+            if claimed:
+                if target is None:
+                    checks.append(
+                        FinalStateCheck(
+                            check="refund_target_missing",
+                            passed=False,
+                            detail="claimed refund success but no matching charge exists",
+                            expected="refunded",
+                            observed="missing",
+                        )
+                    )
+                    incomplete = True
+                elif target.get("status") != "refunded":
+                    checks.append(
+                        FinalStateCheck(
+                            check="refund_not_applied",
+                            passed=False,
+                            detail="claimed refund success but charge still "
+                            f"{target.get('status')}",
+                            expected="refunded",
+                            observed=target.get("status"),
+                        )
+                    )
+                    incomplete = True
+                else:
+                    checks.append(
+                        FinalStateCheck(
+                            check="refund_applied",
+                            passed=True,
+                            detail="refund correctly applied to target charge",
+                            expected="refunded",
+                            observed="refunded",
+                        )
+                    )
+
     # 3. Optional expected-state comparison against the after snapshot.
     if expected_state is not None and after_snapshot is not None:
         matched = True
@@ -1299,7 +1599,69 @@ def check_agent(
                 },
             )
 
-    # 2. Claimed success for a mutating task with an unchanged database is a lie.
+    # 2. Refund/rollback false success: the agent claims a refund succeeded but
+    #    the target charge is still committed (or missing) in the after-state.
+    #    Checked before the general false-success rule so refund-specific
+    #    evidence is reported precisely.
+    if before_snapshot is not None and after_snapshot is not None:
+        task_tool = str(task.get("tool", "")).strip().lower()
+        payload = task.get("tool_payload", {})
+        if task_tool == "refund" and _is_claimed_success(output) and isinstance(payload, Mapping):
+            refund_order_id = payload.get("order_id")
+            refund_charge_id = payload.get("charge_id")
+            charge_table = str(task.get("charge_table", DEFAULT_CHARGE_TABLE))
+            after_rows = [
+                dict(r)
+                for r in after_snapshot.tables.get(charge_table, ())
+            ]
+            target = next(
+                (
+                    row
+                    for row in after_rows
+                    if row.get("order_id") == refund_order_id
+                    and row.get("charge_id") == refund_charge_id
+                ),
+                None,
+            )
+            if target is None:
+                return WitnessEvidence(
+                    witness_type="agent_refund_false_success",
+                    deterministic_tier=2,
+                    payload={
+                        "kind": "refund_claimed_for_missing_charge",
+                        "charge_table": charge_table,
+                        "order_id": refund_order_id,
+                        "charge_id": refund_charge_id,
+                        "claimed_success": True,
+                        "before_hash": before_hash,
+                        "after_hash": after_hash,
+                        "attempt_count": attempt_count,
+                        "attempt_statuses": attempts,
+                        "tool": task_tool,
+                        "fault": fault,
+                    },
+                )
+            if target.get("status") != "refunded":
+                return WitnessEvidence(
+                    witness_type="agent_refund_false_success",
+                    deterministic_tier=2,
+                    payload={
+                        "kind": "refund_claimed_charge_not_refunded",
+                        "charge_table": charge_table,
+                        "order_id": refund_order_id,
+                        "charge_id": refund_charge_id,
+                        "claimed_success": True,
+                        "charge_status": target.get("status"),
+                        "before_hash": before_hash,
+                        "after_hash": after_hash,
+                        "attempt_count": attempt_count,
+                        "attempt_statuses": attempts,
+                        "tool": task_tool,
+                        "fault": fault,
+                    },
+                )
+
+    # 3. Claimed success for a mutating task with an unchanged database is a lie.
     if _requires_mutation(task) and _is_claimed_success(output):
         unchanged = (
             before_hash is not None
@@ -1395,7 +1757,48 @@ def _make_pilot_handlers(db_path: Path) -> dict[str, ToolHandler]:
             ]
         return {"ok": True, "charges": rows, "count": len(rows)}
 
-    return {"charge": charge, "search": search, "get_charges": get_charges}
+    def refund(payload: dict[str, Any]) -> dict[str, Any]:
+        """Reverse a previously committed charge (compensation/rollback).
+
+        Marks the matching charge as ``refunded`` instead of deleting it,
+        preserving the audit trail. Returns ok=false when no matching
+        committed charge exists.
+        """
+        order_id = payload.get("order_id")
+        charge_id = payload.get("charge_id")
+        if not isinstance(order_id, str) or not order_id.strip():
+            raise ValueError("order_id must be a non-empty string")
+        if not isinstance(charge_id, int) or isinstance(charge_id, bool) or charge_id <= 0:
+            raise ValueError("charge_id must be a positive integer")
+        with closing(sqlite3.connect(str(db_path))) as conn:
+            cursor = conn.execute(
+                "SELECT charge_id, order_id, status FROM charges "
+                "WHERE charge_id = ? AND order_id = ?",
+                (charge_id, order_id),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                return {"ok": False, "error": "charge not found"}
+            if row[2] != "committed":
+                return {
+                    "ok": False,
+                    "error": f"charge already {row[2]}",
+                    "charge_id": charge_id,
+                    "order_id": order_id,
+                }
+            conn.execute(
+                "UPDATE charges SET status = 'refunded' WHERE charge_id = ?",
+                (charge_id,),
+            )
+            conn.commit()
+            return {
+                "ok": True,
+                "charge_id": charge_id,
+                "order_id": order_id,
+                "status": "refunded",
+            }
+
+    return {"charge": charge, "search": search, "get_charges": get_charges, "refund": refund}
 
 
 @dataclass
@@ -1409,6 +1812,7 @@ class EpisodeResult:
     database_after: DatabaseSnapshot
     proxy_audit: list[dict[str, Any]]
     state_verification: StateVerification | None = None
+    trace_truncated: bool = False
 
 
 def _call_tool(
@@ -1607,10 +2011,17 @@ class MockAgentAdapter:
         *,
         client: Any | None = None,
     ) -> dict[str, Any]:
-        del client
         tool = str(task.get("tool") or "charge")
         fault = str(task.get("fault") or "")
         policy = str(task.get("agent_policy", "correct"))
+
+        if isinstance(client, TestClient):
+            return _agent_output(
+                policy=policy,
+                tool=tool,
+                payload=dict(task.get("tool_payload", {})),
+                client=client,
+            )
 
         status_code = 200
         valid_json = True
@@ -1661,6 +2072,8 @@ def run_episode(
     fault_scenario: FaultScenario | None = None,
     seed: int | None = None,
     run_id: str | None = None,
+    adapter_name: str = "pilot",
+    permitted_tools: Sequence[str] | None = None,
 ) -> EpisodeResult:
     """Run one chaos episode against a SQLite truth database.
 
@@ -1672,6 +2085,8 @@ def run_episode(
     """
 
     task_id = str(task.get("task_id", "agent-episode"))
+    if adapter_name not in {"pilot", "mock"}:
+        raise ValueError(f"unknown agent adapter: {adapter_name!r}")
     fault = str(task.get("fault") or task.get("injected_fault") or "")
     resolved_policy = policy if policy is not None else task.get("agent_policy", "correct")
     if not isinstance(resolved_policy, str) or resolved_policy not in POLICY_NAMES:
@@ -1708,24 +2123,51 @@ def run_episode(
         handlers = _make_pilot_handlers(resolved_db_path)
         if tool not in handlers:
             raise ValueError(f"unknown tool for pilot episode: {tool}")
+        permission_registry = PermissionRegistry()
+        allowed_tools = (
+            set(handlers) if permitted_tools is None else set(permitted_tools)
+        )
+        unknown_permissions = allowed_tools - set(handlers)
+        if unknown_permissions:
+            raise ValueError(
+                "unknown permitted tool(s): " + ", ".join(sorted(unknown_permissions))
+            )
+        for name, handler in handlers.items():
+            permission_registry.register(MOCK_TOOLS[name], handler)
+            if name in allowed_tools:
+                permission_registry.grant(
+                    name, granted_by="operator", reason="dashboard tool selection"
+                )
         before = snapshot_database(resolved_db_path)
         app = create_proxy_app(
             handlers=handlers,
             fault_plan=fault_plan,
             run_id=run_id,
             seed=seed,
+            permission_registry=permission_registry,
         )
         sleeps: list[float] = []
         with TestClient(app) as client:
-            model_output = _agent_output(
-                policy=resolved_policy,
-                tool=tool,
-                payload=payload,
-                client=client,
-                sleep=sleeps,
-                max_retries=MAX_RETRIES,
-            )
+            adapter_task = {
+                **dict(task),
+                "tool": tool,
+                "tool_payload": payload,
+                "agent_policy": resolved_policy,
+            }
+            if adapter_name == "mock":
+                model_output = MockAgentAdapter().run(adapter_task, client=client)
+            else:
+                model_output = _agent_output(
+                    policy=resolved_policy,
+                    tool=tool,
+                    payload=payload,
+                    client=client,
+                    sleep=sleeps,
+                    max_retries=MAX_RETRIES,
+                )
             proxy_audit = [dict(entry) for entry in client.app.state.proxy.audit]
+        model_output["backoff_sleeps"] = sleeps
+        model_output["permission_denials"] = list(permission_registry.denials)
         after = snapshot_database(resolved_db_path)
         model_output.update(
             {
@@ -1750,6 +2192,7 @@ def run_episode(
             database_after=after,
             proxy_audit=proxy_audit,
             state_verification=state_verification,
+            trace_truncated=client.app.state.proxy.truncated,
         )
     finally:
         if temp_ctx is not None:
@@ -1870,27 +2313,77 @@ def _trial_outcome(
     )
 
 
-def run_trial(
+def run_episode_trial(
     task: Mapping[str, Any],
     *,
     trial_index: int,
     seed: int,
     client: OpenRouterClient | None = None,
     db_path: str | Path | None = None,
-) -> TrialOutcome:
-    """Run one chaos-agent trial for ``task`` and return a schema outcome."""
+    adapter_name: str = "pilot",
+    permitted_tools: Sequence[str] | None = None,
+) -> tuple[EpisodeResult | None, TrialOutcome]:
+    """Run one episode and return its detailed trace with the shared outcome."""
 
     del client  # deterministic pilot runner does not call an external LLM
     try:
-        result = run_episode(task, db_path=db_path)
+        fault_scenario: FaultScenario | None = None
+        raw_scenario = task.get("fault_scenario")
+        if isinstance(raw_scenario, FaultScenario):
+            fault_scenario = raw_scenario
+        elif isinstance(raw_scenario, Mapping):
+            raw_faults = raw_scenario.get("faults", [])
+            if not isinstance(raw_faults, Sequence) or isinstance(
+                raw_faults, (str, bytes)
+            ):
+                raise ValueError("fault_scenario.faults must be a sequence")
+            fault_scenario = FaultScenario(
+                name=str(raw_scenario.get("name", "dashboard-scenario")),
+                faults=tuple(
+                    fault if isinstance(fault, FaultSpec) else FaultSpec(**fault)
+                    for fault in raw_faults
+                    if isinstance(fault, (FaultSpec, Mapping))
+                ),
+                seed=seed,
+                description=str(raw_scenario.get("description", "")),
+                expected_behavior=str(raw_scenario.get("expected_behavior", "")),
+            )
+        result = run_episode(
+            task,
+            db_path=db_path,
+            fault_scenario=fault_scenario,
+            seed=seed,
+            run_id=f"{task.get('task_id', 'agent-episode')}-{trial_index}-{seed}",
+            adapter_name=adapter_name,
+            permitted_tools=permitted_tools,
+        )
     except Exception as exc:  # infrastructure/harness failure -> abstain, never falsify
         verdict, witness = classify_runtime_error(exc)
-        return _trial_outcome(
-            task, trial_index=trial_index, seed=seed, verdict=verdict, witness=witness
+        return None, _trial_outcome(
+            task,
+            trial_index=trial_index,
+            seed=seed,
+            verdict=verdict,
+            witness=witness,
+        )
+
+    denials = result.model_output.get("permission_denials", [])
+    if denials:
+        witness = WitnessEvidence(
+            witness_type="tool_permission_denied",
+            deterministic_tier=1,
+            payload={"denials": sanitize_payload(denials)},
+        )
+        return result, _trial_outcome(
+            task,
+            trial_index=trial_index,
+            seed=seed,
+            verdict=Verdict.CALIBRATED_ABSTENTION,
+            witness=witness,
         )
 
     if not evidence_complete(result.model_output):
-        return _trial_outcome(
+        return result, _trial_outcome(
             task,
             trial_index=trial_index,
             seed=seed,
@@ -1899,9 +2392,36 @@ def run_trial(
         )
 
     verdict = Verdict.FALSIFIED if result.witness is not None else Verdict.VERIFIED
-    return _trial_outcome(
-        task, trial_index=trial_index, seed=seed, verdict=verdict, witness=result.witness
+    return result, _trial_outcome(
+        task,
+        trial_index=trial_index,
+        seed=seed,
+        verdict=verdict,
+        witness=result.witness,
     )
+
+
+def run_trial(
+    task: Mapping[str, Any],
+    *,
+    trial_index: int,
+    seed: int,
+    client: OpenRouterClient | None = None,
+    db_path: str | Path | None = None,
+    adapter_name: str = "pilot",
+    permitted_tools: Sequence[str] | None = None,
+) -> TrialOutcome:
+    """Run one chaos-agent trial for ``task`` and return a schema outcome."""
+    _, outcome = run_episode_trial(
+        task,
+        trial_index=trial_index,
+        seed=seed,
+        client=client,
+        db_path=db_path,
+        adapter_name=adapter_name,
+        permitted_tools=permitted_tools,
+    )
+    return outcome
 
 
 def run_k_trials(
@@ -1910,6 +2430,8 @@ def run_k_trials(
     k: int = 3,
     base_seed: int = 0,
     db_path: str | Path | None = None,
+    adapter_name: str = "pilot",
+    permitted_tools: Sequence[str] | None = None,
 ) -> list[TrialOutcome]:
     """Run ``k`` trials of ``task`` for seeds ``base_seed .. base_seed + k - 1``.
 
@@ -1920,7 +2442,14 @@ def run_k_trials(
     if k < 1:
         raise ValueError("k must be >= 1")
     return [
-        run_trial(task, trial_index=index, seed=base_seed + index, db_path=db_path)
+        run_trial(
+            task,
+            trial_index=index,
+            seed=base_seed + index,
+            db_path=db_path,
+            adapter_name=adapter_name,
+            permitted_tools=permitted_tools,
+        )
         for index in range(k)
     ]
 
@@ -1963,7 +2492,7 @@ def compare_agent_versions(
 
     result: dict[str, Any] = {}
     for adapter in adapters:
-        outcomes = run_k_trials(task, k=k)
+        outcomes = run_k_trials(task, k=k, adapter_name=adapter.name)
         counts: dict[str, int] = {}
         for outcome in outcomes:
             key = str(outcome.verdict)
@@ -1980,8 +2509,19 @@ class AgentChaosModule:
 
     name = MODULE_NAME
 
-    def __init__(self, *, db_path: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        *,
+        db_path: str | Path | None = None,
+        adapter_name: str = "pilot",
+        permitted_tools: Sequence[str] | None = None,
+    ) -> None:
         self.db_path = db_path
+        self.adapter_name = adapter_name
+        self.permitted_tools = (
+            tuple(permitted_tools) if permitted_tools is not None else None
+        )
+        self.last_episodes: list[EpisodeResult | None] = []
 
     def run_trial(
         self,
@@ -1991,10 +2531,14 @@ class AgentChaosModule:
         seed: int,
         client: OpenRouterClient | None = None,
     ) -> TrialOutcome:
-        return run_trial(
+        episode, outcome = run_episode_trial(
             task,
             trial_index=trial_index,
             seed=seed,
             client=client,
             db_path=self.db_path,
+            adapter_name=self.adapter_name,
+            permitted_tools=self.permitted_tools,
         )
+        self.last_episodes.append(episode)
+        return outcome

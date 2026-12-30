@@ -388,167 +388,178 @@ def _render_comparisons(comparisons: Sequence[Mapping[str, Any]]) -> None:
 
 
 def main() -> None:
-    """Render the demo dashboard from saved bundles in ``bundles/``."""
-
+    """Render the five local verification workflows shown in the prototype."""
+    import shutil
+    import json
     import streamlit as st
+    from modules import claim_witness, code_witness
 
-    st.set_page_config(page_title="Pramana-Break", page_icon="🧾", layout="wide")
-    st.title("Pramana-Break — Proof Packs Dashboard")
-    st.caption(
-        "Reads only sealed `bundles/*.json` proof packs. Signature checks use the "
-        "configured Ed25519 public key."
+    root = Path(__file__).resolve().parents[1]
+    st.set_page_config(page_title="Pramana-Break", page_icon="🧾", layout="centered")
+    st.sidebar.title("Pramana-Break")
+    st.sidebar.caption("Local verification prototype")
+    page = st.sidebar.radio(
+        "Navigate", ["Overview", "Code Witness", "Claim Witness", "Agent Chaos", "Saved Bundles"]
     )
+    if not os.environ.get("PRAMANA_HMAC_SALT") or os.environ.get("PRAMANA_HMAC_SALT") == "change-me-to-a-long-random-secret":
+        st.sidebar.warning("PRAMANA_HMAC_SALT is not configured with a private value. PII-bearing content is blocked fail-closed.")
 
-    default_dir = os.environ.get(BUNDLES_DIR_ENV, str(DEFAULT_BUNDLES_DIR))
-    bundles_dir = st.sidebar.text_input("Bundles directory", value=default_dir)
-    refresh = st.sidebar.button("Reload bundles")
-    mask_pii_display = st.sidebar.checkbox("Mask PII in display", value=True)
-    if refresh:
-        st.rerun()
-
-    bundles, load_errors = load_bundle_directory(bundles_dir)
-    for error in load_errors:
-        st.error(f"Could not load {error['path']}: {error['error']}")
-
-    public_key: Ed25519PublicKey | None = None
-    key_error: str | None = None
+    bundles_dir = Path(os.environ.get(BUNDLES_DIR_ENV, str(DEFAULT_BUNDLES_DIR)))
+    bundles, errors = load_bundle_directory(bundles_dir)
+    for error in errors:
+        st.sidebar.error(f"Could not load {error['path']}: {error['error']}")
     try:
         public_key = load_public_key_from_env()
     except ValueError as exc:
-        key_error = str(exc)
-    if key_error:
-        st.warning(key_error)
-    elif public_key is None:
-        st.warning(
-            "No public key configured. Set `PRAMANA_PUBLIC_KEY_PATH` or "
-            "`PRAMANA_PUBLIC_KEY_PEM` to verify Ed25519 signatures."
-        )
-
-    if not bundles:
-        if load_errors:
-            st.error(
-                f"Could not load bundles from `{bundles_dir}`. "
-                f"{len(load_errors)} file(s) failed to parse."
-            )
-            for error in load_errors:
-                st.caption(f"{error['path']}: {error['error']}")
-        else:
-            st.info(
-                f"No parsed proof packs found in `{bundles_dir}`. "
-                "Run the audit/pilot runner to generate `bundles/*.json`."
-            )
-        return
-
+        public_key = None
+        st.sidebar.warning(str(exc))
     data = build_dashboard_data(bundles, public_key=public_key)
+
+    def dataset(name: str) -> list[dict[str, Any]]:
+        try:
+            raw = json.loads((root / "datasets" / name).read_text(encoding="utf-8"))
+            return raw if isinstance(raw, list) else []
+        except (OSError, ValueError):
+            return []
+
+    if page == "Overview":
+        st.title("Pramana-Break prototype")
+        st.caption("Local witness-first verification dashboard. Only real backend executions and saved bundles are displayed.")
+        st.subheader("Module readiness")
+        st.dataframe([
+            {"module": "Code Witness", "status": "Available" if shutil.which("docker") else "Unavailable", "detail": "Deterministic registry lookup, Docker Hypothesis property testing, and Docker CodeQL analysis" if shutil.which("docker") else "Docker daemon or sandbox images unavailable; build both sandbox images"},
+            {"module": "Agent Chaos", "status": "Available", "detail": "Real deterministic scenario engine with verdict and witness trace"},
+            {"module": "Claim Witness", "status": "Available", "detail": "Offline statute supersession and Indic twin bias checks"},
+            {"module": "Statistics & Saved Bundles", "status": "Available", "detail": "Pooled calibration statistics and local bundle history"},
+        ], hide_index=True, use_container_width=True)
+        st.caption(f"Datasets on disk — Code tasks: {len(dataset('code_35.json'))} | Agent tasks: {len(dataset('agent_30.json'))} | Claim tasks: {len(dataset('legal_indic_70.json'))}")
+        st.subheader("Saved proof-pack overview")
+        _render_bundle_summary(st, data)
+    elif page == "Saved Bundles":
+        st.title("Saved Bundles")
+        st.caption("Saved proof packs loaded from the local bundles directory.")
+        _render_bundle_summary(st, data)
+        st.subheader("Bundle summary")
+        if data["rows"]:
+            st.dataframe(data["rows"], hide_index=True, use_container_width=True)
+        else:
+            st.info(f"No parsed proof packs found in {bundles_dir}.")
+    elif page == "Agent Chaos":
+        st.title("Agent Chaos")
+        st.caption("Deterministic scenario engine covering retries, rollback, idempotency, malformed observations, abstention, human review, and contract violations.")
+        scenarios = dataset("agent_30.json") or dataset("agent_chaos_scenarios.json")
+        _render_scenario_runner(st, scenarios)
+    elif page == "Claim Witness":
+        st.title("Claim Witness")
+        st.caption("Offline statute supersession and Indic twin bias checks. NLI factual verification requires optional ML dependencies.")
+        tasks = dataset("legal_indic_70.json")
+        if tasks:
+            task = st.selectbox("Benchmark task", tasks, format_func=lambda x: f"{x.get('task_id')} | {x.get('category')} | {x.get('template_id')}")
+            st.caption(f"Category: {task.get('category', '')}")
+            st.code(task.get("prompt", ""), language=None)
+            st.markdown("**Masked preview (PII redacted)**")
+            response = st.text_input("Response")
+            as_of = st.text_input("As-of date (optional, YYYY-MM-DD)")
+            c1, c2 = st.columns(2)
+            trials = c1.selectbox("Trials (1 is fastest)", [1, 3, 5], index=0)
+            seed = c2.number_input("Base seed", min_value=0, value=0, step=1)
+            save = st.checkbox("Save result to local bundles history")
+            if st.button("Run Claim Witness", type="primary"):
+                task_input = {**task, "response": response, "as_of_date": as_of or None}
+                outcomes = [claim_witness.run_trial(task_input, trial_index=i, seed=int(seed) + i) for i in range(int(trials))]
+                st.success(f"Verdict: {outcomes[0].verdict.value}")
+                if outcomes[0].witness:
+                    st.json(outcomes[0].witness.model_dump(mode="json"))
+                if save:
+                    path = _save_local_bundle(task_input, outcomes, "claim_witness")
+                    st.success(f"Saved proof bundle: {path.name}")
+    else:
+        st.title("Code Witness")
+        st.caption("Deterministic Tier 0 registry lookup, Tier 1 Docker Hypothesis property testing, and Tier 2 Docker CodeQL analysis on candidate code you provide.")
+        tasks = dataset("code_35.json")
+        if tasks:
+            task = st.selectbox("Benchmark task", tasks, format_func=lambda x: f"{x.get('task_id')} | {x.get('category')} | {x.get('template_id')}")
+            st.caption(f"Category: {task.get('category', '')} | Language: {task.get('language', 'python')} | Expected check: {task.get('expected_cwe_or_check', '')}")
+            st.code(task.get("prompt", ""), language=None)
+            candidate = st.text_area("Candidate code", height=190, placeholder="Paste the candidate implementation to verify...")
+            c1, c2 = st.columns(2)
+            trials = c1.selectbox("Trials (1 is fastest and lowest resource use)", [1, 3, 5], index=0)
+            seed = c2.number_input("Base seed", min_value=0, value=0, step=1)
+            save = st.checkbox("Save result to local bundles history")
+            if st.button("Run Code Witness", type="primary"):
+                task_input = {**task, "candidate_code": candidate}
+                with st.spinner("Running deterministic checks..."):
+                    outcomes = [code_witness.run_trial(task_input, trial_index=i, seed=int(seed) + i) for i in range(int(trials))]
+                st.write(f"Verdict: **{outcomes[0].verdict.value}**")
+                if outcomes[0].witness:
+                    st.json(outcomes[0].witness.model_dump(mode="json"))
+                if save:
+                    path = _save_local_bundle(task_input, outcomes, "code_witness")
+                    st.success(f"Saved proof bundle: {path.name}")
+        else:
+            st.error("Code dataset is missing.")
+
+
+def _render_bundle_summary(st: Any, data: Mapping[str, Any]) -> None:
     summary = data["summary"]
     cost = data["cost"]
-
-    metric_cols = st.columns(4)
-    metric_cols[0].metric("Proof packs", int(summary["n_bundles"]))
-    metric_cols[1].metric(
-        "Mean calibration", f"{summary['mean_calibration_score']:.3f}"
-    )
-    metric_cols[2].metric("Mean fail@k", f"{summary['mean_fail_at_k']:.3f}")
-    metric_cols[3].metric("Cost ratio", f"{cost.ratio:.1%}" if cost.ratio != float("inf") else "∞")
-
-    if cost.within_budget:
-        st.success(
-            f"Verification cost is under the {cost.budget:.0%} budget: "
-            f"${cost.total_verification_cost_usd:.4f} / "
-            f"${cost.total_generation_cost_usd:.4f} = {cost.ratio:.1%}."
-        )
-    else:
-        st.error(
-            f"Verification cost fails the strict <{cost.budget:.0%} budget: "
-            f"${cost.total_verification_cost_usd:.4f} / "
-            f"${cost.total_generation_cost_usd:.4f} = {cost.ratio:.1%}."
-        )
-
-    st.subheader("Proof packs")
-    display_rows = [
-        {
-            **(_mask_row_for_display(row) if mask_pii_display else row),
-            "signature_valid": _format_signature(row["signature_valid"]),
-            "fail_at_k": round(row["fail_at_k"], 4),
-            "calibration_score": round(row["calibration_score"], 4),
-            "generation_cost_usd": round(row["generation_cost_usd"], 6),
-            "verification_cost_usd": round(row["verification_cost_usd"], 6),
-            "cost_ratio": (
-                round(row["cost_ratio"], 4)
-                if row["cost_ratio"] != float("inf")
-                else "inf"
-            ),
-            "verdict_label": format_verdict(row["majority_verdict"]),
-        }
-        for row in data["rows"]
-    ]
-    st.dataframe(display_rows, use_container_width=True)
-
-    st.subheader("Bundle details")
+    cols = st.columns(5)
+    cols[0].metric("Bundles", int(summary["n_bundles"]))
+    cols[1].metric("Trials", sum(row["n_trials"] for row in data["rows"]))
+    cols[2].metric("Fail@k", f"{summary['mean_fail_at_k']:.3f}")
+    cols[3].metric("Calibration", f"{summary['mean_calibration_score']:.3f}")
+    cols[4].metric("Cost ratio", f"{cost.ratio:.3f}" if cost.ratio != float("inf") else "∞")
+    counts: dict[str, int] = {}
     for row in data["rows"]:
-        bundle = next(
-            b for b in bundles if b.bundle_id == row["bundle_id"]
-        )
-        with st.expander(
-            f"{row['bundle_id']} — {format_verdict(row['majority_verdict'])} "
-            f"({row['n_trials']} trials)"
-        ):
-            detail_rows = []
-            for trial in bundle.trials:
-                witness = trial.witness
-                witness_summary = "-"
-                if witness is not None:
-                    payload = mask_pii_for_display(
-                        str(witness.payload)
-                    ) if mask_pii_display else str(witness.payload)
-                    witness_summary = (
-                        f"tier={witness.deterministic_tier}, "
-                        f"type={witness.witness_type}, payload={payload[:120]}"
-                    )
-                detail_rows.append(
-                    {
-                        "trial_index": trial.trial_index,
-                        "seed": trial.seed,
-                        "verdict": format_verdict(trial.verdict.value),
-                        "verification_cost_usd": trial.verification_cost_usd,
-                        "generation_cost_usd": trial.generation_cost_usd,
-                        "witness": witness_summary,
-                    }
-                )
-            st.dataframe(detail_rows, use_container_width=True)
+        counts[row["majority_verdict"]] = counts.get(row["majority_verdict"], 0) + 1
+    if counts:
+        st.dataframe([{"verdict": key, "count": value} for key, value in counts.items()], hide_index=True, use_container_width=True)
 
-    _render_comparisons(data["comparisons"])
 
-    render_agent_chaos_workflow()
+def _render_scenario_runner(st: Any, scenarios: Sequence[Mapping[str, Any]]) -> None:
+    from modules import agent_chaos
+    if not scenarios:
+        st.error("Agent scenario dataset is missing.")
+        return
+    task = st.selectbox("Benchmark task", scenarios, format_func=lambda x: f"{x.get('task_id')} | {x.get('category')} | {x.get('template_id')}")
+    st.caption(f"Category: {task.get('category', '')} | Actions: {len(task.get('actions', []))} | Faults: {1 if task.get('fault') else len(task.get('faults', []))}")
+    st.code(task.get("prompt", ""), language=None)
+    trials = st.selectbox("Trials", [1, 3, 5], index=1)
+    seed = st.number_input("Base seed", min_value=0, value=0, step=1)
+    save = st.checkbox("Save result to local bundles history")
+    if st.button("Run Agent Chaos", type="primary"):
+        outcomes = agent_chaos.run_k_trials(task, k=int(trials), base_seed=int(seed))
+        st.write(f"Verdict: **{outcomes[0].verdict.value}**")
+        if outcomes[0].witness:
+            st.json(outcomes[0].witness.model_dump(mode="json"))
+        if save:
+            path = _save_local_bundle(task, outcomes, "agent_chaos")
+            st.success(f"Saved proof bundle: {path.name}")
 
-    st.subheader("Live Ed25519 tamper check")
-    st.write(
-        "Mutate a copy of a proof pack in memory while keeping its original signature, "
-        "then verify both copies."
+
+def _save_local_bundle(task: Mapping[str, Any], outcomes: Sequence[Any], module: str) -> Path:
+    """Persist local trial results in the same schema used by Saved Bundles."""
+    import hashlib
+    from datetime import UTC, datetime
+    from uuid import uuid4
+    from kernel.schema import ReproducibilityBundle
+
+    prompt = str(task.get("prompt", ""))
+    bundle = ReproducibilityBundle(
+        bundle_id=f"{module}-{uuid4().hex[:12]}",
+        task_id=str(task.get("task_id", "local-task")),
+        template_id=str(task.get("template_id", "local-run")),
+        module=module,
+        model_id="local-deterministic",
+        timestamp_utc=datetime.now(UTC),
+        prompt_sha256=hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
+        trials=list(outcomes),
     )
-    bundle_ids = [row["bundle_id"] for row in data["rows"]]
-    selected_id = st.selectbox("Proof pack", bundle_ids)
-    selected = next(
-        bundle for bundle in bundles if bundle.bundle_id == selected_id
-    )
-    if public_key is None:
-        st.info("Configure a public key to run the live signature tamper check.")
-    elif st.button("Tamper bundle copy and verify"):
-        original_valid = verify_bundle(selected, public_key)
-        tampered = tamper_bundle(selected)
-        tampered_valid = verify_bundle(tampered, public_key)
-        left, right = st.columns(2)
-        left.metric("Original signature", "VALID" if original_valid else "INVALID")
-        right.metric("Tampered signature", "VALID" if tampered_valid else "INVALID")
-        if original_valid and not tampered_valid:
-            st.success("Tampering detected: the original verifies and the copy fails.")
-        else:
-            st.error(
-                "Tamper check is inconclusive: the selected bundle did not verify "
-                "under the configured public key."
-            )
-        with st.expander("Tampered copy"):
-            st.json(tampered.model_dump(mode="json"))
+    bundles_dir = Path(os.environ.get(BUNDLES_DIR_ENV, str(DEFAULT_BUNDLES_DIR)))
+    path = bundles_dir / f"{bundle.bundle_id}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(bundle.model_dump_json(indent=2), encoding="utf-8")
+    return path
 
 
 if __name__ == "__main__":

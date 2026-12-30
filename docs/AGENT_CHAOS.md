@@ -82,9 +82,13 @@ lives in `datasets/agent_chaos_scenarios.json`.
 ## Mock / offline execution
 
 `run_agent_chaos_offline` (demo) and `MockAgentAdapter` run fully offline. The
-demo dashboard (`demo/app.py`) exposes the Agent Chaos workflow
-(select agent/workflow, configure permitted tools, select fault scenario, start,
-monitor, inspect traces, review recovery, verify final state, export).
+integrated dashboard (`app.py`, with helpers in `demo/prototype.py`) exposes the
+Agent Chaos workflow: select the pilot or mock adapter, grant permitted tools,
+select a benchmark or expanded scenario, run multiple trials, inspect sanitized
+traces and recovery details, review independent final-state checks, and export
+the masked result JSON. Agent execution, permission checks, and trace records
+come from `modules/agent_chaos.py`; the dashboard routes results through the
+shared kernel bundle contract.
 
 ---
 
@@ -106,7 +110,8 @@ provider, so external dependency failure cannot cascade into a false verdict.
 - Temporary workspaces are created per episode and cleaned up.
 - Network is restricted by default.
 - K=3 trials are supported (`run_k_trials`) with consistency reporting.
-- Known gaps tracked in `docs/AGENT_CHAOS_STAGE0_AUDIT.md` (Section (c)).
+- Remaining roadmap gaps are listed in `docs/FEATURE_IMPLEMENTATION_AUDIT.md`; the
+  Stage 0 report records the pre-upgrade baseline rather than current status.
 
 ## Module-level deployment test
 

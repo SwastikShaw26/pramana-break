@@ -3,6 +3,10 @@
 Thanks for helping build a witness-first verification benchmark. This is a three-person
 team project with strict file ownership so parallel work stays merge-friendly.
 
+Before inspecting or changing project code, every coding agent must read the repository
+root [AGENTS.md](AGENTS.md). It records the required branch and working-tree checks,
+preservation rules, canonical app wiring, security boundaries, and handoff checklist.
+
 ## Branches and ownership
 
 | Branch | Owner | Files you own |

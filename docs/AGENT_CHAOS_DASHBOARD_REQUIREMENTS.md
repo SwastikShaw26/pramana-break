@@ -2,7 +2,7 @@
 
 **Owner:** Teammate / Developer 2 (Agent Chaos)  
 **Coordinate with:** Swastik (shared dashboard integration).  
-**Status:** Requirements only — the teammate owns Agent Chaos-specific requirements; the shared dashboard implementation is owned by Swastik and must not be changed unilaterally.
+**Status:** Implemented in the shared Streamlit entry point (`app.py`) with shared execution and bundle helpers in `demo/prototype.py`; Agent Chaos execution and permission enforcement remain in `modules/agent_chaos.py`.
 
 ---
 
@@ -24,11 +24,14 @@ The Agent Chaos dashboard must let a user:
 ## 2. Execution model
 
 - All Agent Chaos execution in the demo runs **offline against simulated tools** — no OpenRouter credentials, no network, no production credentials.
-- The backend entry point is `demo.app.run_agent_chaos_offline(...)`, which calls `modules.agent_chaos.run_episode(...)` and returns a plain dict with:
+- The shared dashboard calls `demo.prototype.run_agent_chaos(...)`, which uses `kernel.runner.run_bundle(...)` and `modules.agent_chaos.AgentChaosModule`. It also returns the detailed episode records from those same trials for live trace rendering. The lower-level `demo.app.run_agent_chaos_offline(...)` remains a single-run helper.
+- Agent selection (`pilot` or `mock`) and operator-selected permitted tools are passed into `AgentChaosModule` and enforced by `PermissionRegistry` at the simulated tool boundary. A denied call is recorded as HTTP 403 and yields `CALIBRATED_ABSTENTION` with `tool_permission_denied` evidence.
+- Each detailed episode record provides:
   - `status` / `verdict` / `witness`
   - `trace` (the sanitized proxy audit: sequence, tool, fault, status_code, elapsed_ms, request_args, response)
   - `state_verification` (independent final-state verification: consistent, incomplete, side_effects, checks)
-  - `offline: True`
+- The `pilot` and `mock` adapters run against the in-process simulated FastAPI tool proxy; they do not require provider credentials or external network calls.
+- Runs return ordinary `ReproducibilityBundle` values through the shared kernel contract and can be saved to local bundle history.
 - Every trace entry is sanitized: credential-ish argument/response values are redacted to `[REDACTED]`, long strings truncated, and the trace is capped (`MAX_TRACE_ENTRIES = 10_000`) with a `truncated` flag.
 - Each run carries a `run_id` and `seed` stamped on every audit entry for reproducibility.
 
@@ -65,6 +68,9 @@ The interface must clearly explain: **users must not connect production credenti
 - Shared evidence-bundle assembly and signing (handled by `kernel.runner` / `kernel.signer`).
 - Deployment, Docker, health checks, and resource-limit enforcement (shared platform).
 
-## 7. Reference implementation
+## 7. Implementation map
 
-`demo/app.py` — `run_agent_chaos_offline()` and `render_agent_chaos_workflow()` provide a working, offline reference that the shared dashboard can mirror.
+- `app.py` — five-page Streamlit UI and the Agent Chaos workflow.
+- `demo/prototype.py` — task loading, PII-safe display, module dispatch, bundle assembly, signatures, and local history.
+- `modules/agent_chaos.py` — offline adapters, tool registry, permissions, fault proxy, trace capture, and state verification.
+- `tests/test_agent_chaos.py` and `tests/test_prototype_dashboard.py` — module and dashboard wiring checks.

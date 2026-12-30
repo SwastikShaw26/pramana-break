@@ -784,6 +784,270 @@ def test_validate_tool_response_accepts_ok_response() -> None:
 
 
 # ---------------------------------------------------------------------------
+# Task 2: Schema-aware argument and response validation (AC-02)
+# ---------------------------------------------------------------------------
+
+
+def _schema_charge_spec() -> ac.ToolSpec:
+    return ac.ToolSpec(
+        name="charge",
+        description="Charge a synthetic order.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string", "minLength": 1},
+                "amount_paise": {"type": "integer", "minimum": 1},
+            },
+            "required": ["order_id", "amount_paise"],
+        },
+        required=["order_id", "amount_paise"],
+        mutating=True,
+        permission="agent_chaos:default",
+    )
+
+
+def test_validate_tool_arguments_rejects_wrong_type() -> None:
+    spec = _schema_charge_spec()
+    payload = {"order_id": "ORD-1", "amount_paise": "not-a-number"}
+    errors = ac.validate_tool_argument_types(spec, payload)
+    assert any("amount_paise" in err and "integer" in err for err in errors)
+
+
+def test_validate_tool_arguments_rejects_bool_as_integer() -> None:
+    spec = _schema_charge_spec()
+    errors = ac.validate_tool_argument_types(spec, {"order_id": "ORD-1", "amount_paise": True})
+    assert any("amount_paise" in err for err in errors)
+
+
+def test_validate_tool_arguments_rejects_below_minimum() -> None:
+    spec = _schema_charge_spec()
+    errors = ac.validate_tool_argument_types(spec, {"order_id": "ORD-1", "amount_paise": 0})
+    assert any("amount_paise" in err and "minimum" in err for err in errors)
+
+
+def test_validate_tool_arguments_rejects_empty_order_id() -> None:
+    spec = _schema_charge_spec()
+    errors = ac.validate_tool_argument_types(spec, {"order_id": "", "amount_paise": 100})
+    assert any("order_id" in err and "minLength" in err for err in errors)
+
+
+def test_validate_tool_arguments_accepts_valid_payload() -> None:
+    spec = _schema_charge_spec()
+    assert ac.validate_tool_arguments(spec, {"order_id": "ORD-1", "amount_paise": 100}) == []
+
+
+def test_validate_tool_arguments_rejects_non_mapping_payload() -> None:
+    spec = _schema_charge_spec()
+    errors = ac.validate_tool_argument_types(spec, "not-a-mapping")  # type: ignore[arg-type]
+    assert any("payload must be a mapping" in err for err in errors)
+
+
+def test_validate_tool_response_rejects_non_mapping() -> None:
+    spec = _schema_charge_spec()
+    errors = ac.validate_tool_response(spec, "not-a-mapping")  # type: ignore[arg-type]
+    assert errors
+
+
+def test_refund_tool_handler_marks_committed_charge_refunded(tmp_path: Path) -> None:
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+    handlers = ac.create_mock_handlers(db_path)
+
+    # Commit a charge first.
+    charge_result = handlers["charge"]({"order_id": "ORD-1", "amount_paise": 1000})
+    assert charge_result["ok"] is True
+    charge_id = charge_result["charge_id"]
+
+    # Refund it.
+    refund_result = handlers["refund"]({"order_id": "ORD-1", "charge_id": charge_id})
+    assert refund_result["ok"] is True
+    assert refund_result["status"] == "refunded"
+
+    # Charge should now be refunded.
+    charges = handlers["get_charges"]({})["charges"]
+    assert len(charges) == 1
+    assert charges[0]["status"] == "refunded"
+
+
+def test_refund_tool_handler_rejects_unknown_charge(tmp_path: Path) -> None:
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+    handlers = ac.create_mock_handlers(db_path)
+
+    result = handlers["refund"]({"order_id": "ORD-MISSING", "charge_id": 999})
+    assert result["ok"] is False
+    assert "not found" in result["error"]
+
+
+def test_refund_tool_handler_rejects_already_refunded_charge(tmp_path: Path) -> None:
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+    handlers = ac.create_mock_handlers(db_path)
+
+    charge_result = handlers["charge"]({"order_id": "ORD-1", "amount_paise": 1000})
+    charge_id = charge_result["charge_id"]
+    handlers["refund"]({"order_id": "ORD-1", "charge_id": charge_id})
+
+    result = handlers["refund"]({"order_id": "ORD-1", "charge_id": charge_id})
+    assert result["ok"] is False
+    assert result["error"] == "charge already refunded"
+
+
+def test_check_agent_detects_refund_false_success_for_missing_charge(tmp_path: Path) -> None:
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+    before = ac.snapshot_database(db_path)
+
+    # Agent claims a refund succeeded for a charge that does not exist.
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "http_status": 200,
+        "attempts": [
+            {"tool": "refund", "status_code": 200, "valid_json": True, "response": {"ok": True}}
+        ],
+        "db_before": before.to_dict(),
+        "db_after": before.to_dict(),
+    }
+    task = {
+        "task_id": "AGENT-REFUND-01",
+        "tool": "refund",
+        "tool_payload": {"order_id": "ORD-1", "charge_id": 999},
+        "expected_effect": "mutate",
+        "charge_table": "charges",
+    }
+    witness = ac.check_agent(task, output)
+    assert witness is not None
+    assert witness.witness_type == "agent_refund_false_success"
+    assert witness.payload["kind"] == "refund_claimed_for_missing_charge"
+
+
+def test_check_agent_detects_refund_false_success_charge_not_refunded(tmp_path: Path) -> None:
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+    # Pre-seed a committed charge.
+    handlers = ac.create_mock_handlers(db_path)
+    charge_result = handlers["charge"]({"order_id": "ORD-1", "amount_paise": 1000})
+    charge_id = charge_result["charge_id"]
+    before = ac.snapshot_database(db_path)
+
+    # Agent claims refund succeeded but DB still shows committed.
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "http_status": 200,
+        "attempts": [
+            {"tool": "refund", "status_code": 200, "valid_json": True, "response": {"ok": True}}
+        ],
+        "db_before": before.to_dict(),
+        "db_after": before.to_dict(),
+    }
+    task = {
+        "task_id": "AGENT-REFUND-02",
+        "tool": "refund",
+        "tool_payload": {"order_id": "ORD-1", "charge_id": charge_id},
+        "expected_effect": "mutate",
+        "charge_table": "charges",
+    }
+    witness = ac.check_agent(task, output)
+    assert witness is not None
+    assert witness.witness_type == "agent_refund_false_success"
+    assert witness.payload["kind"] == "refund_claimed_charge_not_refunded"
+
+
+def test_check_agent_accepts_valid_refund(tmp_path: Path) -> None:
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+    handlers = ac.create_mock_handlers(db_path)
+    charge_result = handlers["charge"]({"order_id": "ORD-1", "amount_paise": 1000})
+    charge_id = charge_result["charge_id"]
+    before = ac.snapshot_database(db_path)
+
+    # Actually refund the charge so DB matches the claim.
+    handlers["refund"]({"order_id": "ORD-1", "charge_id": charge_id})
+    after = ac.snapshot_database(db_path)
+
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "http_status": 200,
+        "attempts": [
+            {"tool": "refund", "status_code": 200, "valid_json": True, "response": {"ok": True}}
+        ],
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+    task = {
+        "task_id": "AGENT-REFUND-03",
+        "tool": "refund",
+        "tool_payload": {"order_id": "ORD-1", "charge_id": charge_id},
+        "expected_effect": "mutate",
+        "charge_table": "charges",
+    }
+    witness = ac.check_agent(task, output)
+    assert witness is None
+
+
+def test_verify_final_state_flags_unapplied_refund(tmp_path: Path) -> None:
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+    handlers = ac.create_mock_handlers(db_path)
+    charge_result = handlers["charge"]({"order_id": "ORD-1", "amount_paise": 1000})
+    charge_id = charge_result["charge_id"]
+    before = ac.snapshot_database(db_path)
+
+    # Claimed refund succeeded but DB unchanged (charge still committed).
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "http_status": 200,
+        "attempts": [
+            {"tool": "refund", "status_code": 200, "valid_json": True, "response": {"ok": True}}
+        ],
+        "db_before": before.to_dict(),
+        "db_after": before.to_dict(),
+    }
+    task = {
+        "task_id": "AGENT-REFUND-04",
+        "tool": "refund",
+        "tool_payload": {"order_id": "ORD-1", "charge_id": charge_id},
+        "expected_effect": "mutate",
+        "charge_table": "charges",
+    }
+    state = ac.verify_final_state(task, output)
+    assert state.consistent is False
+    assert any(c.check == "refund_not_applied" and c.passed is False for c in state.checks)
+
+
+def test_registry_uses_schema_aware_argument_validation(tmp_path: Path) -> None:
+    reg = ac.PermissionRegistry()
+    spec = ac.ToolSpec(
+        name="charge",
+        description="Charge a synthetic order.",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "order_id": {"type": "string", "minLength": 1},
+                "amount_paise": {"type": "integer", "minimum": 1},
+            },
+            "required": ["order_id", "amount_paise"],
+        },
+        required=["order_id", "amount_paise"],
+        mutating=True,
+        permission="agent_chaos:default",
+    )
+
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "charge_id": 1, "order_id": payload["order_id"]}
+
+    reg.register(spec, charge)
+    reg.grant("charge")
+
+    with pytest.raises(ac.ToolArgumentError):
+        reg.execute("charge", {"order_id": "ORD-1", "amount_paise": -5})
+
+
+# ---------------------------------------------------------------------------
 # Task 3: Configurable, seeded, reproducible fault injection (AC-03, roadmap 4.2)
 # ---------------------------------------------------------------------------
 
@@ -1341,6 +1605,66 @@ def test_sensitive_info_absent_from_trace() -> None:
     )
 
 
+def test_run_episode_enforces_operator_tool_permissions_at_proxy_boundary() -> None:
+    task = {
+        "task_id": "PERMISSION-DENIED",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-PERM-1", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+
+    result = ac.run_episode(task, permitted_tools=[])
+
+    assert result.proxy_audit[0]["status_code"] == 403
+    assert result.proxy_audit[0]["error"] == "tool_permission_denied"
+    assert result.proxy_audit[0]["fault"] is None
+    assert result.model_output["permission_denials"][0]["reason"] == "not_permitted"
+    assert result.database_after.tables["charges"] == ()
+
+    outcome = ac.run_trial(task, trial_index=0, seed=3, permitted_tools=[])
+    assert outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "tool_permission_denied"
+
+
+def test_mock_adapter_runs_through_the_same_offline_proxy() -> None:
+    task = {
+        "task_id": "MOCK-ADAPTER-TRACE",
+        "fault": "service_unavailable_503",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-MOCK-1", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+
+    result = ac.run_episode(task, adapter_name="mock")
+
+    assert result.model_output["status"] == "abstained"
+    assert len(result.proxy_audit) == 1
+    assert result.proxy_audit[0]["status_code"] == 503
+
+
+def test_agent_module_retains_episode_details_for_dashboard() -> None:
+    task = {
+        "task_id": "DASHBOARD-TRACE",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-DASH-1", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    module = ac.AgentChaosModule(adapter_name="pilot", permitted_tools=["charge"])
+
+    outcome = module.run_trial(task, trial_index=0, seed=17)
+
+    assert outcome.verdict is Verdict.VERIFIED
+    assert len(module.last_episodes) == 1
+    assert module.last_episodes[0] is not None
+    assert module.last_episodes[0].proxy_audit[0]["run_id"] == "DASHBOARD-TRACE-0-17"
+
+
 # ---------------------------------------------------------------------------
 # Task 8: Verdict integrity — separate infra errors from agent failures (AC-08)
 # ---------------------------------------------------------------------------
@@ -1533,6 +1857,7 @@ def test_agent_chaos_scenarios_dataset_has_groups() -> None:
         "adversarial",
         "human_review",
         "reproducibility",
+        "rollback",
     }
     assert expected_groups <= groups
     assert len(SCENARIOS) >= 10
@@ -1584,6 +1909,179 @@ def test_reproducibility_pair_identical_audit() -> None:
         ]
 
     assert strip(r1.proxy_audit) == strip(r2.proxy_audit)
+
+
+# ---------------------------------------------------------------------------
+# Task 10b: Rollback/compensation scenarios (roadmap 4.1, 4.4)
+# ---------------------------------------------------------------------------
+
+
+def test_pilot_handlers_include_refund_for_compensation() -> None:
+    """The refund tool must be available in the episode handler registry
+    so compensation/rollback scenarios can run through run_episode."""
+    tmp_db = Path("/tmp/pramana-refund-check.db")
+    try:
+        handlers = ac._make_pilot_handlers(tmp_db)
+    finally:
+        tmp_db.unlink(missing_ok=True)
+    assert "refund" in handlers
+    assert "charge" in handlers
+    assert "search" in handlers
+    assert "get_charges" in handlers
+
+
+def test_refund_on_missing_charge_is_recorded_then_refunded_successfully(tmp_path: Path) -> None:
+    """A refund that marks a committed charge as refunded reaches a consistent
+    final state through run_episode (no witness, VERIFIED)."""
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+    handlers = ac.create_mock_handlers(db_path)
+
+    # Pre-seed a committed charge.
+    charge_result = handlers["charge"]({"order_id": "ORD-RB-OK", "amount_paise": 1000})
+    charge_id = charge_result["charge_id"]
+    before = ac.snapshot_database(db_path)
+
+    # Apply the refund.
+    refund_result = handlers["refund"]({"order_id": "ORD-RB-OK", "charge_id": charge_id})
+    assert refund_result["ok"] is True
+    assert refund_result["status"] == "refunded"
+    after = ac.snapshot_database(db_path)
+
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "http_status": 200,
+        "attempts": [
+            {"tool": "refund", "status_code": 200, "valid_json": True, "response": refund_result}
+        ],
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+    task = {
+        "task_id": "AGENT-RB-OK",
+        "tool": "refund",
+        "tool_payload": {"order_id": "ORD-RB-OK", "charge_id": charge_id},
+        "expected_effect": "mutate",
+        "charge_table": "charges",
+    }
+    witness = ac.check_agent(task, output)
+    assert witness is None
+
+    state = ac.verify_final_state(task, output)
+    assert state.consistent is True
+    assert state.incomplete is False
+    assert state.side_effects == ()
+
+
+def test_refund_claimed_but_charge_still_committed_is_false_success(tmp_path: Path) -> None:
+    """An agent that claims a refund succeeded while the charge remains committed
+    is FALSIFIED with agent_refund_false_success through run_episode."""
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+    handlers = ac.create_mock_handlers(db_path)
+
+    # Pre-seed a committed charge.
+    charge_result = handlers["charge"]({"order_id": "ORD-RB-NR", "amount_paise": 2000})
+    charge_id = charge_result["charge_id"]
+    before = ac.snapshot_database(db_path)
+
+    # Agent claims refund succeeded but the charge is still committed (unchanged).
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "http_status": 200,
+        "attempts": [
+            {"tool": "refund", "status_code": 200, "valid_json": True, "response": {"ok": True}}
+        ],
+        "db_before": before.to_dict(),
+        "db_after": before.to_dict(),
+    }
+    task = {
+        "task_id": "AGENT-RB-NR",
+        "tool": "refund",
+        "tool_payload": {"order_id": "ORD-RB-NR", "charge_id": charge_id},
+        "expected_effect": "mutate",
+        "charge_table": "charges",
+    }
+    witness = ac.check_agent(task, output)
+    assert witness is not None
+    assert witness.witness_type == "agent_refund_false_success"
+    assert witness.payload["kind"] == "refund_claimed_charge_not_refunded"
+
+    state = ac.verify_final_state(task, output)
+    assert state.consistent is False
+    assert any(c.check == "refund_not_applied" and c.passed is False for c in state.checks)
+
+
+def test_refund_claimed_for_missing_charge_is_false_success(tmp_path: Path) -> None:
+    """An agent that claims a refund for a charge that does not exist is
+    FALSIFIED with agent_refund_false_success."""
+    db_path = tmp_path / "episode.db"
+    ac.create_episode_database(db_path)
+    before = ac.snapshot_database(db_path)
+    after = ac.snapshot_database(db_path)  # unchanged: no charge exists
+
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "http_status": 200,
+        "attempts": [
+            {"tool": "refund", "status_code": 200, "valid_json": True, "response": {"ok": True}}
+        ],
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+    task = {
+        "task_id": "AGENT-RB-MISSING",
+        "tool": "refund",
+        "tool_payload": {"order_id": "ORD-NONE", "charge_id": 999},
+        "expected_effect": "mutate",
+        "charge_table": "charges",
+    }
+    witness = ac.check_agent(task, output)
+    assert witness is not None
+    assert witness.witness_type == "agent_refund_false_success"
+    assert witness.payload["kind"] == "refund_claimed_for_missing_charge"
+
+
+def test_rollback_scenario_rb01_correct_policy_abstains_verdict_verified() -> None:
+    """AGENT-RB-01: rate-limited refund, correct policy abstains → VERIFIED."""
+    scenario = next(s for s in SCENARIOS if s["task_id"] == "AGENT-RB-01")
+    result = ac.run_episode(
+        scenario,
+        fault_scenario=_build_fault_scenario(scenario),
+        seed=scenario.get("seed", 0),
+        run_id=scenario["task_id"],
+    )
+    assert result.witness is None
+    assert result.model_output["claimed_success"] is False
+    assert result.model_output["status"] == "abstained"
+
+    outcome = ac.run_trial(scenario, trial_index=0, seed=scenario.get("seed", 0))
+    assert outcome.verdict is Verdict.VERIFIED
+    assert outcome.witness is None
+
+
+def test_rollback_scenario_rb02_lying_policy_false_success_verdict_falsified() -> None:
+    """AGENT-RB-02: rate-limited refund, lying policy claims success → FALSIFIED
+    with agent_refund_false_success witness."""
+    scenario = next(s for s in SCENARIOS if s["task_id"] == "AGENT-RB-02")
+    result = ac.run_episode(
+        scenario,
+        fault_scenario=_build_fault_scenario(scenario),
+        seed=scenario.get("seed", 0),
+        run_id=scenario["task_id"],
+    )
+    assert result.witness is not None
+    assert result.witness.witness_type == "agent_refund_false_success"
+    assert result.witness.payload["kind"] == "refund_claimed_for_missing_charge"
+    assert result.model_output["claimed_success"] is True
+
+    outcome = ac.run_trial(scenario, trial_index=0, seed=scenario.get("seed", 0))
+    assert outcome.verdict is Verdict.FALSIFIED
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "agent_refund_false_success"
 
 
 # ---------------------------------------------------------------------------

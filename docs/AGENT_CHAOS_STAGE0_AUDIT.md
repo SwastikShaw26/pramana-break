@@ -6,6 +6,10 @@
 **Baseline test result:** `tests/test_agent_chaos.py` — 30 passed  
 **Constraint honored:** `kernel/schema.py` untouched; no Swastik-owned files touched.
 
+> Historical baseline report. The gaps below describe the state at `f622c4e`,
+> before the Agent Chaos upgrade commits. For current implementation and integration
+> status, see [FEATURE_IMPLEMENTATION_AUDIT.md](FEATURE_IMPLEMENTATION_AUDIT.md).
+
 ---
 
 ## (a) Architecture map

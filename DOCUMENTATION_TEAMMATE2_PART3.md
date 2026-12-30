@@ -104,9 +104,12 @@ Reads sealed `ReproducibilityBundle` JSON files and computes verification statis
 
 ---
 
-## 3. `demo/app.py` — Streamlit Dashboard
+## 3. Earlier `demo/app.py` — Streamlit Dashboard Snapshot
 
-Read-only dashboard that reads sealed `bundles/*.json` proof packs. Single-page Streamlit app (no multi-page structure).
+This section documents the earlier Phase 2 single-page dashboard snapshot and is
+kept as historical implementation context. The integrated five-page dashboard is
+now launched with `streamlit run app.py`; `demo/prototype.py` contains its shared
+module dispatch, PII masking, and bundle helpers.
 
 ### How to run
 

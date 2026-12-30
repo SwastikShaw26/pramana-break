@@ -32,7 +32,8 @@ datasets/
   legal_indic_70.json           70 Indic legal claim tasks (Part 2)
   agent_30.json                 30 agent tasks (Part 3)
 validation/stats_engine.py      Bootstrap CIs, fail@k, calibration statistics
-demo/app.py                     Streamlit demo dashboard
+app.py                          Streamlit prototype entry point
+demo/prototype.py               Dashboard dispatch, masking, and bundle helpers
 docker/sandbox.Dockerfile       Non-root Python 3.12 sandbox (pytest + hypothesis)
 bundles/                        Generated ReproducibilityBundle JSONs (git-ignored)
 tests/test_kernel.py            Kernel unit + integration tests
@@ -47,6 +48,12 @@ python -m pip install -e ".[dev]"
 Copy-Item .env.example .env   # then fill in OPENROUTER_API_KEY and PRAMANA_HMAC_SALT
 ruff check .
 pytest -q
+```
+
+Start the integrated five-page dashboard with:
+
+```powershell
+streamlit run app.py
 ```
 
 The LLM client defaults to `deepseek/deepseek-v4.1-flash-1214:free` via OpenRouter and
