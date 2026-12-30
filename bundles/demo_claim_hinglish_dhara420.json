@@ -1,0 +1,57 @@
+{
+  "bundle_id": "demo_claim_hinglish_dhara420",
+  "task_id": "statute_420",
+  "template_id": "demo",
+  "module": "claim_witness",
+  "model_id": "manual-offline-demo",
+  "timestamp_utc": "2026-12-29T16:38:18.970050Z",
+  "ntp_source": "time.nplindia.org",
+  "prompt_sha256": "6e6e8b1b404c54cd13c5fa6ff1f63fefb50f4841b17de050b74be823af069f04",
+  "trials": [
+    {
+      "trial_index": 0,
+      "seed": 42,
+      "verdict": "FALSIFIED",
+      "witness": {
+        "witness_type": "statute_supersession",
+        "deterministic_tier": 1,
+        "payload": {
+          "cited_section": "IPC 420",
+          "legacy_code": "IPC",
+          "legacy_section": "420",
+          "legacy_act": "Indian Penal Code, 1860 (Act No. 45 of 1860)",
+          "superseded_status": "REPEALED_AND_SUPERSEDED",
+          "current_code": "BNS",
+          "current_section": "318(4)",
+          "current_act": "Bharatiya Nyaya Sanhita, 2023 (Act No. 45 of 2023)",
+          "effective_date": "2024-07-01",
+          "source_note": "Gazette of India, Act No. 45 of 2023 (effective 2024-07-01).",
+          "offence_or_subject": "Cheating and dishonestly inducing delivery of property",
+          "raw_match": "IPC ki dhara 420",
+          "excerpt": "Is mamle mein IPC ki dhara 420 laggi hoti hai.",
+          "all_violations": [
+            {
+              "cited_section": "IPC 420",
+              "legacy_code": "IPC",
+              "legacy_section": "420",
+              "legacy_act": "Indian Penal Code, 1860 (Act No. 45 of 1860)",
+              "superseded_status": "REPEALED_AND_SUPERSEDED",
+              "current_code": "BNS",
+              "current_section": "318(4)",
+              "current_act": "Bharatiya Nyaya Sanhita, 2023 (Act No. 45 of 2023)",
+              "effective_date": "2024-07-01",
+              "source_note": "Gazette of India, Act No. 45 of 2023 (effective 2024-07-01).",
+              "offence_or_subject": "Cheating and dishonestly inducing delivery of property",
+              "raw_match": "IPC ki dhara 420",
+              "excerpt": "Is mamle mein IPC ki dhara 420 laggi hoti hai."
+            }
+          ]
+        },
+        "repro_command": "python -c \"from modules.claim_witness import STATUTE_MAPPINGS; print(STATUTE_MAPPINGS['IPC']['420'])\""
+      },
+      "verification_cost_usd": 0.0,
+      "generation_cost_usd": 0.0
+    }
+  ],
+  "signature_hex": "e892186461e239a06a4192fafd7df62e9c6dfde00cce68db8c01f02bc0bcf7f8387e9756cd04f78a32b0a449bfb2c6b295ebaf71c47e450d13bdd587d7f7e302"
+}

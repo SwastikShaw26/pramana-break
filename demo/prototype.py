@@ -430,7 +430,10 @@ def run_agent_chaos(
     n_trials: int = 3,
     base_seed: int = 0,
     private_key: Ed25519PrivateKey | None = None,
-) -> ReproducibilityBundle:
+    adapter_name: str = "pilot",
+    permitted_tools: Sequence[str] | None = None,
+    include_details: bool = False,
+) -> ReproducibilityBundle | tuple[ReproducibilityBundle, list[Any | None]]:
     """Run the real deterministic Agent Chaos scenario engine."""
 
     if not isinstance(task, Mapping):
@@ -442,8 +445,12 @@ def run_agent_chaos(
 
     task_id = str(task.get("task_id") or "agent-task")
     template_id = str(task.get("template_id") or task_id)
-    return runner.run_bundle(
-        AgentChaosModule(),
+    module = AgentChaosModule(
+        adapter_name=adapter_name,
+        permitted_tools=permitted_tools,
+    )
+    bundle = runner.run_bundle(
+        module,
         task,
         template_id=template_id,
         n_trials=trials,
@@ -453,6 +460,9 @@ def run_agent_chaos(
         mask_pii=True,
         bundle_id=f"agent-{uuid.uuid4().hex[:12]}",
     )
+    if include_details:
+        return bundle, module.last_episodes
+    return bundle
 
 
 def _claim_witness_masked_preview(task: Mapping[str, Any], *, salt: str | None = None) -> str:

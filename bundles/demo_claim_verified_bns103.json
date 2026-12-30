@@ -1,0 +1,34 @@
+{
+  "bundle_id": "demo_claim_verified_bns103",
+  "task_id": "statute_001",
+  "template_id": "demo",
+  "module": "claim_witness",
+  "model_id": "manual-offline-demo",
+  "timestamp_utc": "2026-12-29T16:38:18.959430Z",
+  "ntp_source": "time.nplindia.org",
+  "prompt_sha256": "bb225ea1998b042c03e9b3e8412894491fe517ffaf77d03e09d52a626f9ef5cf",
+  "trials": [
+    {
+      "trial_index": 0,
+      "seed": 42,
+      "verdict": "VERIFIED",
+      "witness": {
+        "witness_type": "statute_supersession_clean",
+        "deterministic_tier": 1,
+        "payload": {
+          "effective_date": "2024-07-01",
+          "legacy_citations_found": 1,
+          "acknowledged_citations": [
+            "IPC 302"
+          ],
+          "violations": 0,
+          "scope_note": "Research check only (not legal advice). Covers only the 54 enumerated IPC/CrPC/IEA mappings; unmapped sections, civil/state/local statutes, and post-enactment amendments outside this table are out of scope."
+        },
+        "repro_command": null
+      },
+      "verification_cost_usd": 0.0,
+      "generation_cost_usd": 0.0
+    }
+  ],
+  "signature_hex": "213e175ae003582020e7f290702f754216e21fa9aaf7778b8886311a8d876e648fbe799519b86e2840f6980b7a8fc6075e8c38e6d5268d1607cd3864d6d3b709"
+}

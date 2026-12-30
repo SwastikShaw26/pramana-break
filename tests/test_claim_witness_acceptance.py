@@ -517,9 +517,10 @@ def test_accept_statute_missing_input_abstention() -> None:
 def test_accept_app_module_loads_without_error() -> None:
     """Verify app.py can be imported without triggering errors (import-time safety)."""
     import importlib.util
-    spec = importlib.util.spec_from_file_location(
-        "app_module", "C:\\Users\\Ujjaw\\pramana-break\\app.py"
-    )
+    from pathlib import Path
+
+    app_path = Path(__file__).resolve().parent.parent / "app.py"
+    spec = importlib.util.spec_from_file_location("app_module", str(app_path))
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     # Verify the module loaded and has expected attributes

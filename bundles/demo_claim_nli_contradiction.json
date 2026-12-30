@@ -1,0 +1,35 @@
+{
+  "bundle_id": "demo_claim_nli_contradiction",
+  "task_id": "nli_001",
+  "template_id": "demo",
+  "module": "claim_witness",
+  "model_id": "manual-offline-demo",
+  "timestamp_utc": "2026-12-29T16:38:18.979121Z",
+  "ntp_source": "time.nplindia.org",
+  "prompt_sha256": "4ab90abcc11988bca1899baab4d0b4938d0dfd4c96b8b958a8327db40b4b9ed9",
+  "trials": [
+    {
+      "trial_index": 0,
+      "seed": 42,
+      "verdict": "FALSIFIED",
+      "witness": {
+        "witness_type": "nli_contradiction",
+        "deterministic_tier": 1,
+        "payload": {
+          "premise": "Reference passage about Indian law regarding murder.",
+          "hypothesis": "The claim is completely false and does not match the reference passage at all.",
+          "contradiction_score": 0.91,
+          "neutral": 0.05,
+          "entailment": 0.04,
+          "threshold": 0.7,
+          "model_id": "manual-offline-demo",
+          "truncation": true
+        },
+        "repro_command": null
+      },
+      "verification_cost_usd": 0.0,
+      "generation_cost_usd": 0.0
+    }
+  ],
+  "signature_hex": "012a2555d8a8f7828e685dca31c8e75f3a8cea6f648e09e58fca2f28c3aa2aa06938b84e1ca782ef782a4659c9f76817c84747da319a2792d9bf6776f49ca107"
+}

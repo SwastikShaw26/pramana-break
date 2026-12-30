@@ -22,12 +22,17 @@ dist/
 *.sarif
 codeql_db/
 
-# Generated bundles (keep the directory itself)
+# Generated bundles (keep the directory itself).
+# Sanitized demo bundles are shareable; locally generated run outputs stay ignored.
 bundles/*.json
 !bundles/.gitkeep
+!bundles/demo_*.json
 
 # Internal handoff documentation
 Pramana_Break_Phase_2_Team_Handoff.md
 
 # Phase 2 planning and audit working documents (not product code)
 .planning/
+
+# Teammate work-package instruction (consumed; not product code)
+pramana_break_teammate_agent_chaos_work_package.md

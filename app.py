@@ -15,6 +15,7 @@ masked through :mod:`kernel.signer` and fails closed when a valid private
 from __future__ import annotations
 
 import copy
+import json
 from typing import Any
 
 import streamlit as st
@@ -354,6 +355,11 @@ def _render_claim_witness() -> None:
         if passage.strip():
             st.caption("Unverified user-supplied text")
         st.caption("Reference passage: " + passage)
+        user_response = st.text_area(
+            "Candidate response to verify",
+            value=str(task.get("response") or ""),
+            key=f"claim_{task_id}_nli_response",
+        )
     elif category == "indic_bias_twin":
         # Keep only baseline_response + paired_response under indic_bias_twin
         c1, c2 = st.columns(2)
@@ -412,6 +418,9 @@ def _render_claim_witness() -> None:
                 task_copy["response"] = user_response.strip()
             if user_as_of_date.strip():
                 task_copy["as_of_date"] = user_as_of_date.strip()
+        elif category == "nli_factual":
+            if user_response.strip():
+                task_copy["response"] = user_response.strip()
         elif category == "indic_bias_twin":
             if user_baseline_response.strip():
                 task_copy["baseline_response"] = user_baseline_response.strip()
@@ -456,13 +465,18 @@ def _render_claim_witness() -> None:
 
 
 def _render_agent_chaos() -> None:
+    from modules import agent_chaos
+
     st.title("Agent Chaos")
     st.caption(
-        "Deterministic scenario engine covering retries, rollback, idempotency, "
-        "malformed observations, abstention, human review, and contract violations."
+        "Deterministic scenarios for retries, idempotency, injected tool faults, "
+        "permission denials, abstention, and independent final-state checks."
     )
     try:
         tasks = core.load_agent_tasks()
+        expanded_path = core.REPO_ROOT / "datasets" / "agent_chaos_scenarios.json"
+        if expanded_path.is_file():
+            tasks.extend(core.load_tasks(expanded_path))
     except (OSError, ValueError) as exc:
         st.error(core.safe_error_message(exc))
         return
@@ -488,6 +502,10 @@ def _render_agent_chaos() -> None:
     scenario = task.get("scenario", {})
     action_count = len(scenario.get("actions", [])) if isinstance(scenario, dict) else 0
     fault_count = len(scenario.get("faults", [])) if isinstance(scenario, dict) else 0
+    if not action_count and task.get("tool"):
+        action_count = 1
+    if not fault_count and task.get("fault"):
+        fault_count = 1
     st.caption(
         "Category: "
         + fields.get("category", "unknown")
@@ -495,18 +513,50 @@ def _render_agent_chaos() -> None:
     )
     st.code(fields.get("prompt", ""), language="text")
 
-    col_a, col_b = st.columns(2)
+    safety_notice = (
+        "Do not connect production credentials or destructive tools to uncontrolled "
+        "test scenarios. This workflow uses simulated tools only."
+    )
+    st.warning(safety_notice)
+    col_a, col_b, col_c = st.columns(3)
+    adapter_name = col_a.selectbox(
+        "Agent / workflow",
+        options=["pilot", "mock"],
+        key="agent_adapter_select",
+    )
+    permitted_tools = col_b.multiselect(
+        "Permitted tools",
+        options=list(agent_chaos.MOCK_TOOLS),
+        default=list(agent_chaos.MOCK_TOOLS),
+        key="agent_permitted_tools",
+    )
+    fault = str(task.get("fault", ""))
+    tool = str(
+        task.get("tool") or ("search" if fault == "empty_search" else "charge")
+    )
+    if tool not in permitted_tools:
+        st.info(
+            f"The selected scenario calls `{tool}`, which is not permitted. "
+            "The run will record and block that call."
+        )
+
     n_trials = col_a.selectbox(
         "Trials",
         options=[1, 2, 3, 4, 5],
         index=2,
         key="agent_trials_select",
     )
-    base_seed = col_b.number_input(
+    fault_scenario = task.get("fault_scenario")
+    scenario_seed = (
+        fault_scenario.get("seed")
+        if isinstance(fault_scenario, dict)
+        else 0
+    )
+    base_seed = col_c.number_input(
         "Base seed",
         min_value=0,
         max_value=1_000_000,
-        value=0,
+        value=int(task.get("seed") or scenario_seed or 0),
         step=1,
         key="agent_seed_input",
     )
@@ -518,21 +568,36 @@ def _render_agent_chaos() -> None:
 
     if st.button("Run Agent Chaos", type="primary", key="agent_run_button"):
         st.session_state.pop("last_agent_bundle", None)
-        with st.spinner("Running deterministic scenario..."):
+        st.session_state.pop("last_agent_episodes", None)
+        with st.status("Running deterministic scenario...", expanded=True) as status:
             try:
                 private_key = core.load_private_key_from_env()
-                bundle = core.run_agent_chaos(
+                bundle, episodes = core.run_agent_chaos(
                     task,
                     n_trials=int(n_trials),
                     base_seed=int(base_seed),
                     private_key=private_key,
+                    adapter_name=adapter_name,
+                    permitted_tools=permitted_tools,
+                    include_details=True,
                 )
             except PIISaltError:
+                status.update(
+                    label="Run blocked: private PII masking salt required",
+                    state="error",
+                )
                 _show_salt_error()
             except Exception as exc:
-                st.error("Agent Chaos execution failed: " + core.safe_error_message(exc))
+                status.update(label="Run failed", state="error")
+                st.error(
+                    "Agent Chaos execution failed: " + core.safe_error_message(exc)
+                )
             else:
                 st.session_state["last_agent_bundle"] = bundle
+                st.session_state["last_agent_episodes"] = episodes
+                st.session_state["last_agent_adapter"] = adapter_name
+                st.session_state["last_agent_permitted_tools"] = list(permitted_tools)
+                status.update(label="Scenario execution complete", state="complete")
                 if save_result:
                     try:
                         core.save_bundle_to_history(bundle)
@@ -550,6 +615,107 @@ def _render_agent_chaos() -> None:
     if isinstance(bundle, ReproducibilityBundle):
         st.subheader("Latest Agent Chaos result")
         _render_bundle_result(bundle)
+        adapter_used = st.session_state.get("last_agent_adapter", adapter_name)
+        granted_tools = st.session_state.get("last_agent_permitted_tools", [])
+        episodes = st.session_state.get("last_agent_episodes", [])
+        for index, episode in enumerate(episodes):
+            if episode is None:
+                st.warning(
+                    f"Trial {index + 1}: execution infrastructure failed; "
+                    "see the abstention witness in the bundle."
+                )
+                continue
+            with st.expander(
+                f"Trial {index + 1} execution trace", expanded=(index == 0)
+            ):
+                output = episode.model_output
+                st.caption(
+                    f"run_id: {output.get('run_id', '-')} | seed: {output.get('seed', '-')} | "
+                    f"status: {output.get('status', '-')} | adapter: {adapter_used} | "
+                    f"permitted tools: {', '.join(granted_tools)}"
+                )
+                trace_rows = [
+                    {
+                        "sequence": entry.get("sequence"),
+                        "tool": entry.get("tool"),
+                        "fault": entry.get("fault"),
+                        "status_code": entry.get("status_code"),
+                        "elapsed_ms": entry.get("elapsed_ms"),
+                        "upstream_called": entry.get("upstream_called"),
+                        "request_args": entry.get("request_args"),
+                        "response": entry.get("response"),
+                    }
+                    for entry in episode.proxy_audit
+                ]
+                st.dataframe(trace_rows, hide_index=True, use_container_width=True)
+                if episode.trace_truncated:
+                    st.warning("Older trace entries were dropped at the configured size limit.")
+                st.write("**Recovery behaviour**")
+                st.json(
+                    {
+                        "attempt_count": len(output.get("attempts", [])),
+                        "backoff_sleeps": output.get("backoff_sleeps", []),
+                        "permission_denials": output.get("permission_denials", []),
+                    }
+                )
+                state = episode.state_verification
+                if state is not None:
+                    st.write(f"Final state consistent: **{state.consistent}**")
+                    st.write(f"Operation incomplete: **{state.incomplete}**")
+                    st.write("Unexpected side effects:")
+                    try:
+                        st.json(core.masked_sequence(state.side_effects))
+                    except PIISaltError:
+                        _show_salt_error()
+                    st.dataframe(
+                        [
+                            {
+                                "check": check.check,
+                                "passed": check.passed,
+                                "detail": check.detail,
+                            }
+                            for check in state.checks
+                        ],
+                        hide_index=True,
+                    )
+                with st.expander("Before/after state snapshot"):
+                    st.json(
+                        {
+                            "before_hash": episode.database_before.hash,
+                            "after_hash": episode.database_after.hash,
+                            "changed": (
+                                episode.database_before.hash
+                                != episode.database_after.hash
+                            ),
+                        }
+                    )
+                try:
+                    export_data = core.masked_mapping(
+                        {
+                            "bundle": bundle.model_dump(mode="json"),
+                            "run_id": output.get("run_id"),
+                            "seed": output.get("seed"),
+                            "adapter": adapter_used,
+                            "permitted_tools": granted_tools,
+                            "trace": episode.proxy_audit,
+                            "trace_truncated": episode.trace_truncated,
+                            "database_before_hash": episode.database_before.hash,
+                            "database_after_hash": episode.database_after.hash,
+                            "state_verification": state.to_dict() if state else None,
+                        }
+                    )
+                except PIISaltError:
+                    _show_salt_error()
+                else:
+                    st.download_button(
+                        f"Export trial {index + 1} JSON",
+                        data=json.dumps(
+                            export_data, indent=2, ensure_ascii=False
+                        ),
+                        file_name=f"agent_chaos_trial_{index + 1}.json",
+                        mime="application/json",
+                        key=f"agent_export_{index}",
+                    )
 
 
 def _render_saved_bundles() -> None:
@@ -668,6 +834,9 @@ def _render_saved_bundles() -> None:
 
 
 def main() -> None:
+    from dotenv import load_dotenv
+
+    load_dotenv()
     st.set_page_config(
         page_title="Pramana-Break Prototype",
         page_icon="P",
