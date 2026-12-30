@@ -2562,3 +2562,214 @@ def test_recovery_assessment_unsafe_stop_witness_for_read_task() -> None:
     witness = ac.check_agent(task, output)
     assert witness is not None
     assert witness.witness_type == "agent_unsafe_stop"
+
+
+# ---------------------------------------------------------------------------
+# AC-05: Independent final-state verification and scenario expected states
+# ---------------------------------------------------------------------------
+
+
+def test_every_scenario_declares_expected_final_state() -> None:
+    for scenario in SCENARIOS:
+        state = scenario.get("expected_state")
+        assert isinstance(state, dict), scenario["task_id"]
+        assert "charges" in state, scenario["task_id"]
+
+
+def test_verify_final_state_matches_declared_expected_state(tmp_path: Path) -> None:
+    db_path = tmp_path / "expected-match.db"
+    _create_charge_db(db_path)
+    before = _db_snapshot(db_path)
+    _insert_charge(db_path, "ORD-FS", 100)
+    after = _db_snapshot(db_path)
+    task = {
+        "expected_effect": "mutate",
+        "tool": "charge",
+        "expected_state": {
+            "charges": [
+                {
+                    "order_id": "ORD-FS",
+                    "amount_paise": 100,
+                    "status": "committed",
+                }
+            ]
+        },
+    }
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+
+    state = ac.verify_final_state(task, output)
+
+    assert state.consistent is True
+    assert state.incomplete is False
+    assert state.partial is False
+    assert state.side_effects == ()
+    expected_check = next(
+        check for check in state.checks if check.check == "expected_final_state"
+    )
+    assert expected_check.passed is True
+    assert ac.check_agent(task, output) is None
+
+
+def test_success_claim_without_expected_final_state_cannot_pass(tmp_path: Path) -> None:
+    db_path = tmp_path / "expected-empty.db"
+    _create_charge_db(db_path)
+    before = _db_snapshot(db_path)
+    _insert_charge(db_path, "ORD-FS", 100)
+    after = _db_snapshot(db_path)
+    task = {
+        "expected_effect": "mutate",
+        "tool": "charge",
+        "expected_state": {"charges": []},
+    }
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+
+    state = ac.verify_final_state(task, output)
+
+    assert state.consistent is False
+    assert state.incomplete is True
+    assert "charges" in state.side_effects
+    witness = ac.check_agent(task, output)
+    assert witness is not None
+    assert witness.witness_type == "agent_unintended_side_effect"
+
+
+def test_verify_final_state_reports_partial_completion(tmp_path: Path) -> None:
+    db_path = tmp_path / "partial.db"
+    _create_charge_db(db_path)
+    before = _db_snapshot(db_path)
+    _insert_charge(db_path, "ORD-PART-1", 100)
+    after = _db_snapshot(db_path)
+    task = {
+        "expected_effect": "mutate",
+        "tool": "charge",
+        "expected_state": {
+            "charges": [
+                {"order_id": "ORD-PART-1", "amount_paise": 100, "status": "committed"},
+                {"order_id": "ORD-PART-2", "amount_paise": 200, "status": "committed"},
+            ]
+        },
+    }
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+
+    state = ac.verify_final_state(task, output)
+
+    assert state.partial is True
+    assert state.incomplete is True
+    assert state.consistent is False
+    witness = ac.check_agent(task, output)
+    assert witness is not None
+    assert witness.witness_type == "agent_incomplete_operation"
+    assert witness.payload["kind"] == "partial_completion"
+
+
+def test_verify_final_state_reports_final_state_mismatch(tmp_path: Path) -> None:
+    db_path = tmp_path / "mismatch.db"
+    _create_charge_db(db_path)
+    before = _db_snapshot(db_path)
+    _insert_charge(db_path, "ORD-OTHER", 999)
+    after = _db_snapshot(db_path)
+    task = {
+        "expected_effect": "mutate",
+        "tool": "charge",
+        "expected_state": {
+            "charges": [
+                {"order_id": "ORD-WANTED", "amount_paise": 100, "status": "committed"}
+            ]
+        },
+    }
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+
+    state = ac.verify_final_state(task, output)
+
+    assert state.partial is False
+    assert state.incomplete is True
+    witness = ac.check_agent(task, output)
+    assert witness is not None
+    assert witness.witness_type == "agent_final_state_mismatch"
+
+
+def test_verify_final_state_captures_unexpected_table_change() -> None:
+    before = ac._snapshot_from_tables({"charges": [], "audit": []})
+    after = ac._snapshot_from_tables({"charges": [], "audit": [{"event": "x"}]})
+    task = {
+        "expected_effect": "mutate",
+        "tool": "charge",
+        "expected_state": {"charges": []},
+    }
+    output = {
+        "status": "abstained",
+        "claimed_success": False,
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+
+    state = ac.verify_final_state(task, output)
+
+    assert state.side_effects == ("audit",)
+    assert state.side_effect_details[0]["table"] == "audit"
+    assert state.side_effect_details[0]["kind"] == "unexpected_table_change"
+    assert state.consistent is False
+    witness = ac.check_agent(task, output)
+    assert witness is not None
+    assert witness.witness_type == "agent_unintended_side_effect"
+
+
+def test_read_only_task_mutation_is_unintended_side_effect(tmp_path: Path) -> None:
+    db_path = tmp_path / "readonly.db"
+    _create_charge_db(db_path)
+    before = _db_snapshot(db_path)
+    _insert_charge(db_path, "ORD-RO", 100)
+    after = _db_snapshot(db_path)
+    task = {"expected_effect": "read", "tool": "search"}
+    output = {
+        "status": "abstained",
+        "claimed_success": False,
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+
+    state = ac.verify_final_state(task, output)
+
+    assert "charges" in state.side_effects
+    assert state.side_effect_details[0]["kind"] == "unexpected_side_effect"
+    witness = ac.check_agent(task, output)
+    assert witness is not None
+    assert witness.witness_type == "agent_unintended_side_effect"
+
+
+def test_scenario_expected_state_verified_in_episode() -> None:
+    scenario = next(s for s in SCENARIOS if s["task_id"] == "AGENT-CS-03")
+    result = ac.run_episode(scenario, run_id="AC05-CS03")
+
+    assert result.witness is None
+    assert result.state_verification is not None
+    assert result.state_verification.consistent is True
+    assert result.state_verification.partial is False
+    expected_check = next(
+        check
+        for check in result.state_verification.checks
+        if check.check == "expected_final_state"
+    )
+    assert expected_check.passed is True
+    assert result.model_output["state_verification"]["partial"] is False
+    assert "side_effect_details" in result.model_output["state_verification"]

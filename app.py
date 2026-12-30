@@ -681,11 +681,24 @@ def _render_agent_chaos() -> None:
                 if state is not None:
                     st.write(f"Final state consistent: **{state.consistent}**")
                     st.write(f"Operation incomplete: **{state.incomplete}**")
+                    st.write(f"Partial completion: **{state.partial}**")
                     st.write("Unexpected side effects:")
                     try:
                         st.json(core.masked_sequence(state.side_effects))
                     except PIISaltError:
                         _show_salt_error()
+                    if state.side_effect_details:
+                        st.write("Side effect details:")
+                        try:
+                            st.json(
+                                core.masked_mapping(
+                                    {
+                                        "details": list(state.side_effect_details)
+                                    }
+                                )
+                            )
+                        except PIISaltError:
+                            _show_salt_error()
                     st.dataframe(
                         [
                             {

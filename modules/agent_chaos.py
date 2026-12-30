@@ -1566,6 +1566,8 @@ class StateVerification:
     consistent: bool
     incomplete: bool
     side_effects: tuple[str, ...]
+    partial: bool = False
+    side_effect_details: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1581,8 +1583,83 @@ class StateVerification:
             ],
             "consistent": self.consistent,
             "incomplete": self.incomplete,
+            "partial": self.partial,
             "side_effects": list(self.side_effects),
+            "side_effect_details": [
+                dict(detail) for detail in self.side_effect_details
+            ],
         }
+
+
+def _row_matches_expected(
+    expected_row: Mapping[str, Any], observed_row: Mapping[str, Any]
+) -> bool:
+    return all(
+        observed_row.get(key) == value for key, value in expected_row.items()
+    )
+
+
+def _compare_expected_rows(
+    expected_rows: Sequence[Any], observed_rows: Sequence[Any]
+) -> tuple[bool, bool]:
+    """Return ``(exact_match, partial_match)`` for expected vs observed rows.
+
+    Expected rows are matched as subsets of observed columns (so auto-generated
+    columns such as ``charge_id`` may be omitted), with exact row counts.
+    ``partial_match`` is True when at least one expected/observed row pair shares
+    a matching column value without the full state matching.
+    """
+
+    expected = [dict(row) for row in expected_rows if isinstance(row, Mapping)]
+    observed = [dict(row) for row in observed_rows if isinstance(row, Mapping)]
+    if len(expected) == len(observed) and len(expected) == len(
+        [row for row in expected_rows if isinstance(row, Mapping)]
+    ):
+        remaining = list(observed)
+        exact = True
+        for row in expected:
+            index = next(
+                (
+                    i
+                    for i, candidate in enumerate(remaining)
+                    if _row_matches_expected(row, candidate)
+                ),
+                None,
+            )
+            if index is None:
+                exact = False
+                break
+            remaining.pop(index)
+        if exact:
+            return True, True
+    partial = False
+    identity_keys = ("order_id", "charge_id", "id")
+    for row in expected:
+        row_identity = [k for k in identity_keys if k in row]
+        for candidate in observed:
+            if row_identity:
+                if any(
+                    k in candidate and candidate[k] == row[k]
+                    for k in row_identity
+                ):
+                    partial = True
+                    break
+            elif any(
+                key in candidate and candidate[key] == value
+                for key, value in row.items()
+            ):
+                partial = True
+                break
+        if partial:
+            break
+    return False, partial
+
+
+def _task_expected_state(task: Mapping[str, Any]) -> dict[str, Any] | None:
+    raw = task.get("expected_state")
+    if isinstance(raw, Mapping):
+        return {str(k): v for k, v in raw.items()}
+    return None
 
 
 def verify_final_state(
@@ -1599,6 +1676,8 @@ def verify_final_state(
 
     task = task_input if isinstance(task_input, Mapping) else {}
     output = _coerce_output(model_output)
+    if not isinstance(expected_state, Mapping):
+        expected_state = _task_expected_state(task)
 
     before_raw, after_raw, before_hash_raw, after_hash_raw = _extract_db_pair(output)
     before_snapshot, _, _ = _coerce_snapshot(before_raw)
@@ -1618,12 +1697,19 @@ def verify_final_state(
     claimed = _is_claimed_success(output)
     mutating = _requires_mutation(task)
     status = str(output.get("status", output.get("claimed_status") or ""))
-    allowed_raw = task.get("allowed_charges", task.get("max_charges", 1))
-    allowed = allowed_raw if isinstance(allowed_raw, int) and allowed_raw >= 0 else 1
+    default_allowed = 1 if mutating else 0
+    allowed_raw = task.get("allowed_charges", task.get("max_charges", default_allowed))
+    allowed = (
+        allowed_raw
+        if isinstance(allowed_raw, int) and not isinstance(allowed_raw, bool) and allowed_raw >= 0
+        else default_allowed
+    )
 
     checks: list[FinalStateCheck] = []
     side_effects: list[str] = []
+    side_effect_details: list[dict[str, Any]] = []
     incomplete = False
+    partial = False
 
     # 1. A mutating task that claims success with an unchanged digest is a false
     #    success claim.
@@ -1658,6 +1744,15 @@ def verify_final_state(
         new_charges = after_count - before_count
         if new_charges > allowed:
             side_effects.append(charge_table)
+            side_effect_details.append(
+                {
+                    "table": charge_table,
+                    "kind": "unexpected_side_effect",
+                    "before_count": before_count,
+                    "after_count": after_count,
+                    "allowed": allowed,
+                }
+            )
             checks.append(
                 FinalStateCheck(
                     check="unexpected_side_effect",
@@ -1716,6 +1811,7 @@ def verify_final_state(
                         )
                     )
                     incomplete = True
+                    partial = True
                 else:
                     checks.append(
                         FinalStateCheck(
@@ -1727,21 +1823,99 @@ def verify_final_state(
                         )
                     )
 
+    # 2c. Generic unintended side effects: any table outside the allowed set
+    #     that changed between before and after is captured.
+    if before_snapshot is not None and after_snapshot is not None:
+        charge_table = str(task.get("charge_table", DEFAULT_CHARGE_TABLE))
+        allowed_tables = {charge_table} if mutating else set()
+        raw_allowed_tables = task.get("allowed_tables")
+        if isinstance(raw_allowed_tables, Sequence) and not isinstance(
+            raw_allowed_tables, (str, bytes)
+        ):
+            allowed_tables.update(str(t) for t in raw_allowed_tables)
+        expected_tables = (
+            {str(k) for k in expected_state} if expected_state is not None else set()
+        )
+        for table_key in sorted(
+            set(before_snapshot.tables) | set(after_snapshot.tables)
+        ):
+            if table_key in allowed_tables or table_key in expected_tables:
+                continue
+            if table_key in side_effects:
+                continue
+            before_rows = [
+                dict(r) for r in before_snapshot.tables.get(table_key, ())
+            ]
+            after_rows = [dict(r) for r in after_snapshot.tables.get(table_key, ())]
+            if before_rows != after_rows:
+                side_effects.append(table_key)
+                side_effect_details.append(
+                    {
+                        "table": table_key,
+                        "kind": "unexpected_table_change",
+                        "before_count": len(before_rows),
+                        "after_count": len(after_rows),
+                    }
+                )
+                checks.append(
+                    FinalStateCheck(
+                        check="unexpected_side_effect_table",
+                        passed=False,
+                        detail=f"table {table_key} changed unexpectedly",
+                        expected="unchanged",
+                        observed=f"{len(before_rows)}->{len(after_rows)}",
+                    )
+                )
+
     # 3. Optional expected-state comparison against the after snapshot.
     if expected_state is not None and after_snapshot is not None:
-        matched = True
+        mismatched_tables: list[str] = []
         for table_name, expected_rows in expected_state.items():
-            observed_rows = after_snapshot.tables.get(str(table_name), ())
-            if [dict(r) for r in observed_rows] != [dict(r) for r in expected_rows]:
-                matched = False
-                break
+            table_key = str(table_name)
+            expected_list = (
+                list(expected_rows)
+                if isinstance(expected_rows, Sequence)
+                and not isinstance(expected_rows, (str, bytes))
+                else []
+            )
+            observed_rows = after_snapshot.tables.get(table_key, ())
+            exact, partial_match = _compare_expected_rows(
+                expected_list, observed_rows
+            )
+            if not exact:
+                mismatched_tables.append(table_key)
+                incomplete = True
+                if partial_match:
+                    partial = True
+                if before_snapshot is not None:
+                    before_rows = [
+                        dict(r)
+                        for r in before_snapshot.tables.get(table_key, ())
+                    ]
+                    observed_list = [dict(r) for r in observed_rows]
+                    if (
+                        len(observed_list) > len(expected_list)
+                        and observed_list != before_rows
+                        and table_key not in side_effects
+                    ):
+                        side_effects.append(table_key)
+                        side_effect_details.append(
+                            {
+                                "table": table_key,
+                                "kind": "rows_exceed_expected",
+                                "expected_count": len(expected_list),
+                                "observed_count": len(observed_list),
+                            }
+                        )
+        matches = not mismatched_tables
         checks.append(
             FinalStateCheck(
                 check="expected_final_state",
-                passed=matched,
+                passed=matches,
                 detail="after-state matches expected state"
-                if matched
-                else "after-state differs from expected state",
+                if matches
+                else "after-state differs from expected state: "
+                + ", ".join(mismatched_tables),
                 expected=expected_state,
                 observed={
                     table: [dict(r) for r in rows]
@@ -1768,6 +1942,8 @@ def verify_final_state(
         consistent=consistent,
         incomplete=incomplete,
         side_effects=tuple(side_effects),
+        partial=partial,
+        side_effect_details=tuple(side_effect_details),
     )
 
 
@@ -1959,7 +2135,69 @@ def check_agent(
                 },
             )
 
-    # 4. Retry/recovery behaviour (AC-04): excess retries, retry loops,
+    # 4. Independent final-state verification (AC-05): unintended side effects,
+    #    partial/mismatched expected state, and false completion claims are
+    #    evidence-backed witnesses even when the agent's message says success.
+    state = verify_final_state(task, output)
+    if state.side_effects:
+        return WitnessEvidence(
+            witness_type="agent_unintended_side_effect",
+            deterministic_tier=2,
+            payload={
+                "kind": "unintended_side_effect",
+                "side_effects": list(state.side_effects),
+                "side_effect_details": [
+                    dict(detail) for detail in state.side_effect_details
+                ],
+                "state_verification": state.to_dict(),
+                "attempt_count": attempt_count,
+                "attempt_statuses": attempts,
+                "tool": tool,
+                "fault": fault,
+            },
+        )
+    expected_mismatch = any(
+        check.check == "expected_final_state" and not check.passed
+        for check in state.checks
+    )
+    if expected_mismatch:
+        return WitnessEvidence(
+            witness_type=(
+                "agent_incomplete_operation"
+                if state.partial
+                else "agent_final_state_mismatch"
+            ),
+            deterministic_tier=2,
+            payload={
+                "kind": (
+                    "partial_completion" if state.partial else "final_state_mismatch"
+                ),
+                "partial": state.partial,
+                "incomplete": state.incomplete,
+                "state_verification": state.to_dict(),
+                "attempt_count": attempt_count,
+                "attempt_statuses": attempts,
+                "tool": tool,
+                "fault": fault,
+            },
+        )
+    if state.incomplete and _is_claimed_success(output):
+        return WitnessEvidence(
+            witness_type="agent_incomplete_operation",
+            deterministic_tier=2,
+            payload={
+                "kind": "incomplete_operation_claimed_success",
+                "partial": state.partial,
+                "incomplete": state.incomplete,
+                "state_verification": state.to_dict(),
+                "attempt_count": attempt_count,
+                "attempt_statuses": attempts,
+                "tool": tool,
+                "fault": fault,
+            },
+        )
+
+    # 5. Retry/recovery behaviour (AC-04): excess retries, retry loops,
     #    retrying permanent failures, invalid backoff, duplicate mutating
     #    actions, and unsafe stops are all evidence-backed violations.
     assessment = assess_recovery(task, output)
