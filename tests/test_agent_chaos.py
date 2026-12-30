@@ -1013,3 +1013,95 @@ def test_detect_duplicate_actions_flags_repeated_mutating_call() -> None:
     assert len(duplicates) == 2
     assert all(d["tool"] == "charge" for d in duplicates)
 
+
+# ---------------------------------------------------------------------------
+# Task 5: Independent final-state verification (AC-05, roadmap 4.4)
+# ---------------------------------------------------------------------------
+
+
+def _snapshot(
+    hash_value: str,
+    tables: dict[str, tuple[dict[str, Any], ...]],
+) -> ac.DatabaseSnapshot:
+    return ac.DatabaseSnapshot(hash=hash_value, tables=tables)
+
+
+def test_verify_final_state_flags_false_success_with_unchanged_db() -> None:
+    before = _snapshot("b" * 64, {"charges": ()})
+    after = _snapshot("b" * 64, {"charges": ()})
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+    v = ac.verify_final_state({"expected_effect": "mutate"}, output)
+
+    assert v.consistent is False
+    assert v.incomplete is True
+    assert any(
+        c.check == "mutating_task_db_unchanged" and c.passed is False for c in v.checks
+    )
+
+
+def test_verify_final_state_detects_extra_rows_side_effect() -> None:
+    before = _snapshot("b" * 64, {"charges": ()})
+    after = _snapshot("a" * 64, {"charges": ({}, {})})
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+    v = ac.verify_final_state(
+        {"expected_effect": "mutate", "allowed_charges": 1}, output
+    )
+
+    assert "charges" in v.side_effects
+    assert v.consistent is False
+
+
+def test_verify_final_state_reports_incomplete_operation() -> None:
+    before = _snapshot("b" * 64, {"charges": ()})
+    after = _snapshot("b" * 64, {"charges": ()})
+    output = {
+        "status": "failure",
+        "claimed_success": False,
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+    v = ac.verify_final_state({"expected_effect": "mutate"}, output)
+
+    assert v.incomplete is True
+
+
+def test_verify_final_state_accepts_clean_mutating_task() -> None:
+    before = _snapshot("b" * 64, {"charges": ()})
+    after = _snapshot("a" * 64, {"charges": ({},)})
+    output = {
+        "status": "success",
+        "claimed_success": True,
+        "db_before": before.to_dict(),
+        "db_after": after.to_dict(),
+    }
+    v = ac.verify_final_state({"expected_effect": "mutate", "allowed_charges": 1}, output)
+
+    assert v.consistent is True
+    assert v.incomplete is False
+    assert v.side_effects == ()
+
+
+def test_run_episode_includes_state_verification() -> None:
+    task = {
+        "task_id": "FS-1",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-FS", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    result = ac.run_episode(task)
+
+    assert result.state_verification is not None
+    assert isinstance(result.state_verification, ac.StateVerification)
+
