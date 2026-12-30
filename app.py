@@ -779,6 +779,7 @@ def _render_agent_chaos() -> None:
                             "correlation_id": output.get("correlation_id"),
                             "seed": output.get("seed"),
                             "duration_ms": output.get("duration_ms"),
+                            "resource_usage": output.get("resource_usage"),
                             "adapter": adapter_used,
                             "permitted_tools": granted_tools,
                             "trace": episode.proxy_audit,

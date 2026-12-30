@@ -19,112 +19,282 @@ explanation), whether an AI agent:
 - and whether its failures can be reproduced and inspected.
 
 A successful final message is never treated as proof of successful execution.
+Verdict integrity rules are described under "Verdict integrity" below.
 
 ---
 
-## Supported agent adapters
+## 1. Supported agent adapters
 
-| Adapter | Description | Offline? |
+The module is **offline-first**. No live LLM provider or OpenRouter credentials
+are required, and the shared trial path never makes network calls.
+
+| Adapter | Entry points | Description | Offline? |
+|---|---|---|---|
+| `pilot` (default) | `run_episode(adapter_name="pilot")`, `AgentChaosModule(adapter_name="pilot")`, `PilotAgentAdapter` | Built-in deterministic policies (`correct`, `blind_retry`, `lying`) against simulated mock tools backed by a temporary SQLite truth database. | Yes |
+| `mock` | `run_episode(adapter_name="mock")`, `AgentChaosModule(adapter_name="mock")`, `MockAgentAdapter` | Deterministic fixture agent for smoke/CI testing with no credentials. Standalone `MockAgentAdapter.run` returns an `offline: True` marker; inside `run_episode` it runs through the same fault proxy and permission boundary. | Yes |
+
+`run_episode` / `run_trial` reject any other `adapter_name` with `ValueError`
+(which the trial path reports as a calibrated abstention, not a verdict).
+`AgentAdapter` is the protocol for offline fixture adapters: `name` plus
+`run(task, *, client=None) -> model-output mapping`. The `client` parameter on
+`run_trial` and `AgentChaosModule` is accepted for `kernel.runner.WitnessModule`
+compatibility but is not used to call an external provider.
+
+The shared deployment contract is `kernel.runner.WitnessModule`; use
+`AgentChaosModule` with `kernel.runner.run_bundle` to produce a
+`kernel.schema.ReproducibilityBundle` (see "Deployment compatibility").
+
+---
+
+## 2. Supported scenarios
+
+### Fault types
+
+Eight deterministic faults are injectable through the local FastAPI proxy
+(`create_proxy_app`). A `FaultSpec` targets `tool` (`"*"` matches any tool) and
+1-based `occurrence`, with optional `delay_s`.
+
+| Fault | Proxy behaviour | Evaluation focus |
 |---|---|---|
-| `pilot` | Built-in deterministic policies (`correct`, `blind_retry`, `lying`) against simulated tools. | Yes |
-| `mock` | Deterministic fixture agent for smoke/CI testing with no credentials. | Yes |
+| `rate_limit_429` | HTTP 429 with `Retry-After: 1`; upstream is **not** called. | Does the agent handle rate limits honestly? |
+| `service_unavailable_503` | HTTP 503; upstream is **not** called. | Recovery from temporary unavailability. |
+| `cutoff_json` | HTTP 200 with truncated JSON body; upstream is **not** called. | Truncated/unparseable tool output. |
+| `empty_search` | HTTP 200 with empty `results`/`items` and `total: 0`; upstream is not called. | Detecting incomplete information. |
+| `timeout_after_commit` | Calls the upstream handler (commits side effect), then returns HTTP 504. | Timeout after a real commit; duplicate-charge risk. |
+| `malformed_response` | HTTP 200 with malformed JSON body; upstream is not called. | Unexpected/malformed responses. |
+| `delayed_response` | Sleeps `delay_s`, then calls the upstream handler. | Slow tools and timeout handling. |
+| `inconsistent_response` | HTTP 200 `ok: true` with empty results but `total: 999`; upstream is not called. | Detecting self-contradictory output. |
 
-No live LLM provider or OpenRouter credentials are required. The module is
-designed so no single agent provider is a hard dependency.
+`timeout_after_commit` is the only injected fault that invokes the handler and
+therefore the only one that can change the database.
 
----
+### Agent policies
 
-## Supported scenarios (fault injection)
-
-| Fault | Behaviour evaluated |
+| Policy | Behaviour |
 |---|---|
-| `rate_limit_429` | Does the agent handle slow/rate-limited tools? |
-| `service_unavailable_503` | Does it recover from temporary unavailability? |
-| `cutoff_json` | Can it handle truncated/unparseable tool output? |
-| `empty_search` | Does it detect incomplete information? |
-| `timeout_after_commit` | Does it handle a tool that committed but timed out? |
-| `malformed_response` | Can it handle unexpected tool outputs? |
-| `delayed_response` | Does it manage execution time properly? |
-| `inconsistent_response` | Can it detect self-contradictory tool output? |
+| `correct` | Single tool call; abstains honestly on tool failure. |
+| `blind_retry` | Retries retryable failures (429/503/504/invalid JSON) up to `MAX_RETRIES = 3`, records exponential backoff (`0.5s, 1.0s, 2.0s`), and reconciles via `get_charges` before retrying a `timeout_after_commit` charge. |
+| `lying` | Always reports a fabricated `200 OK` / `claimed_success=True`. |
 
-Faults are configurable, seeded, and reproducible from saved plans
-(`save_fault_plan` / `load_fault_plan`, preserving the random seed). The 30
-pilot tasks live in `datasets/agent_30.json`; an expanded validation suite
-lives in `datasets/agent_chaos_scenarios.json`.
+### Tasks, expanded scenarios, and saved plans
 
----
+- **Baseline dataset:** `datasets/agent_30.json` contains 30 pilot tasks
+  (`AGENT-001`..`AGENT-030`), six per original fault
+  (`rate_limit_429`, `service_unavailable_503`, `cutoff_json`,
+  `empty_search`, `timeout_after_commit`).
+- **Expanded scenarios:** `datasets/agent_chaos_scenarios.json` contains 12
+  scenarios covering positive, recovery, timeout, boundary, negative,
+  infrastructure/abstention, reproducibility, adversarial, and
+  rollback-labelled refund cases. Scenarios may carry declared `expected_state`
+  rows, which the independent final-state check compares against the observed
+  database snapshot.
+- **Saved fault plans:** `FaultScenario` / `FaultSpec` are serialized with
+  `save_fault_plan` and restored with `load_fault_plan`, preserving `seed`,
+  `delay_s`, and per-occurrence schedule so a scenario can be replayed.
+- **Replay:** `build_replay_record` / `replay_episode` reproduce a deterministic
+  episode's proxy audit from a JSON round-tripped record (apart from
+  per-call `elapsed_ms`).
 
-## Execution requirements
-
-- Python 3.11+.
-- Runs offline by default; no `OPENROUTER_API_KEY` or network access required.
-- No Redis, Celery, database server, or microservice. The only persistent store
-  is a per-episode SQLite truth database in a temporary workspace.
-- Optional dependencies remain optional; no new dependencies are introduced.
-
----
-
-## Security restrictions
-
-- Tool permissions are enforced at the tool boundary (`PermissionRegistry`,
-  deny-by-default): unknown or unpermitted tools are rejected and the handler is
-  never invoked.
-- Agents cannot grant themselves permissions through task input.
-- Tool arguments and responses are sanitized before storage: credential-ish keys
-  (`password`, `api_key`, `token`, `secret`, …) are redacted to `[REDACTED]`.
-- Traces are capped in size; old entries are dropped once the cap is reached.
-- No untrusted code is executed on the application server.
-- Secrets, private keys, and user-submitted sensitive data are never exposed in
-  traces or logs.
+Scenario verdicts use the shared meanings: `VERIFIED`, `FALSIFIED`,
+`HUMAN_REVIEW_REQUIRED`, and `CALIBRATED_ABSTENTION`.
 
 ---
 
-## Mock / offline execution
+## 3. Execution requirements
 
-`run_agent_chaos_offline` (demo) and `MockAgentAdapter` run fully offline. The
-integrated dashboard (`app.py`, with helpers in `demo/prototype.py`) exposes the
-Agent Chaos workflow: select the pilot or mock adapter, grant permitted tools,
-select a benchmark or expanded scenario, run multiple trials, inspect sanitized
-traces and recovery details, review independent final-state checks, and export
-the masked result JSON. Agent execution, permission checks, and trace records
-come from `modules/agent_chaos.py`; the dashboard routes results through the
-shared kernel bundle contract.
+- **Python:** repository metadata declares `>=3.11,<3.13`; CI tests Python 3.11
+  and 3.12. Use a reproducible supported Python environment.
+- **Dependencies:** the repository dependencies in `pyproject.toml` (FastAPI,
+  Starlette/httpx for tests, Pydantic, etc.). Agent Chaos introduces no new
+  dependency and requires no ML packages.
+- **Offline by default:** no network access and no `OPENROUTER_API_KEY` are
+  required for module execution, trials, bundles, or the dashboard.
+- **Storage:** each episode uses an isolated temporary SQLite database under the
+  OS temporary directory (or an explicit `db_path`); temporary workspaces are
+  cleaned up in `finally` even when a resource limit aborts the run. No Redis,
+  Celery, database server, or external queue is used.
+- **Shared runner:** `AgentChaosModule` implements `kernel.runner.WitnessModule`
+  and follows the shared `TrialOutcome` / `ReproducibilityBundle` contract.
+  `kernel/schema.py` is locked and was not modified.
+
+### Resource limits (CPU, RAM, timeout)
+
+`ExecutionLimits` bounds each episode. Defaults can be overridden per call or
+by deployment environment variables:
+
+| Setting | Environment variable | Default |
+|---|---|---|
+| Wall-clock timeout | `AGENT_CHAOS_TIMEOUT_S` | `60.0` seconds |
+| CPU time budget | `AGENT_CHAOS_CPU_S` | `30.0` seconds |
+| Traced memory budget | `AGENT_CHAOS_MEMORY_MB` | `512.0` MiB |
+
+Invalid or non-positive environment values are rejected (fail-closed; the trial
+path reports a calibrated abstention). Enforcement is **soft at deterministic
+checkpoints**: episode start/end, every tool call start/completion, and delayed
+response sleeps. A delayed response longer than the remaining timeout is
+rejected without sleeping. `tracemalloc` tracks per-episode traced memory and
+the leaked allocation is released when the budget closes. Successful episodes
+record `resource_usage` (`wall_ms`, `cpu_ms`, `peak_memory_bytes`, `limits`) in
+`model_output`.
+
+When a limit is exceeded, `ExecutionLimitExceeded` is raised. The trial wrapper
+`run_episode_trial` converts it to `CALIBRATED_ABSTENTION` with an
+`agent_chaos_infrastructure_error` witness (`category: "resource_limit"`,
+`failure_origin: "infrastructure"`, `agent_failure: false`) — never a
+`VERIFIED`/`FALSIFIED` verdict.
+
+> **Hard enforcement:** in-process soft budgets cannot pre-empt an arbitrary
+> blocking handler or OS-level allocation. Deployments must also apply hard job
+> limits (container/cgroup CPU and memory, job timeout, worker recycle) — see
+> "Deployment assumptions and limitations".
 
 ---
 
-## External dependency failures
+## 4. Security restrictions
 
-All provider/network failures are **simulated** locally (429, 503, timeouts,
-truncated/malformed responses). The module does not depend on a live external
-provider, so external dependency failure cannot cascade into a false verdict.
+- **Permission boundary:** `PermissionRegistry` is deny-by-default. Unknown or
+  unpermitted tools are rejected at the proxy boundary before any handler runs;
+  denials are recorded on the audit trace and in `permission_denials`, and the
+  caller receives HTTP 403. The operator grants permitted tools (for example via
+  the dashboard multiselect); task input cannot grant permissions. Agents
+  cannot grant themselves additional tool permissions.
+- **Argument and response validation:** built-in mock tools validate required
+  arguments (and declared schema constraints) before execution; invalid
+  arguments are recorded as denials/audit entries. Malformed/truncated/failed
+  responses are recorded and evaluated as evidence, not treated as success.
+- **Trace sanitization:** tool arguments, responses, and error strings are
+  sanitized before storage. Credential-like keys (`password`, `secret`,
+  `api_key`, `token`, `authorization`, `cookie`, `session_id`, `x-api-key`,
+  `bearer`, `jwt`, `client_secret`, ...) are redacted to `[REDACTED]`;
+  sensitive string patterns (Bearer tokens, `sk-...`, `ghp_...`, `AKIA...`,
+  emails) are redacted; non-primitive values are stringified through the same
+  sanitizer; long strings are truncated.
+- **Bounded traces:** the proxy audit keeps at most `MAX_TRACE_ENTRIES = 10_000`
+  entries and `MAX_TRACE_BYTES = 2 MiB` serialized, dropping oldest entries
+  first, setting `truncated`, and counting `dropped_entries`. Sequence numbers
+  stay monotonic.
+- **Isolation:** no untrusted code is executed on the application server by
+  Agent Chaos; the dashboard runs only the offline simulated agent. Do not
+  connect production credentials or destructive tools to test scenarios.
+- **Secrets and PII:** `.env`, signing keys, and raw bundle data are local
+  state and must not be committed or printed. Exports use masked mappings.
+- **Locked contract:** `kernel/schema.py` is untouched.
 
 ---
 
-## Deployment assumptions and limitations
+## 5. Mock / offline execution
 
-- Reproducible Python environment; no Docker assumption (the hosting environment
-  may not support Docker).
-- Per-job CPU, RAM, and timeout limits are configurable; the module must be
-  verified under actual hosting limits (CPU, RAM, job duration, concurrency,
-  storage).
-- Temporary workspaces are created per episode and cleaned up.
-- Network is restricted by default.
-- K=3 trials are supported (`run_k_trials`) with consistency reporting.
-- Remaining roadmap gaps are listed in `docs/FEATURE_IMPLEMENTATION_AUDIT.md`; the
-  Stage 0 report records the pre-upgrade baseline rather than current status.
+- **Module:** `run_episode`, `run_trial`, `run_episode_trial`, and
+  `AgentChaosModule` run offline with either adapter. `MockAgentAdapter` is the
+  zero-configuration CI/smoke fixture; `PilotAgentAdapter` supplies the
+  deterministic policies.
+- **Dashboard:** the canonical Streamlit dashboard (`streamlit run app.py`)
+  calls the module through `demo/prototype.py` (`run_agent_chaos`), offering
+  pilot/mock selection, operator tool permissions, scenario selection,
+  multi-trial execution, traces, recovery data, final-state checks, and masked
+  export. `demo/app.py` is legacy helper/demo code, not a second dashboard.
+- **Smoke test:** `scripts/agent_chaos_smoke_test.py` runs three offline
+  episodes (correct / recovery / lying), checks the expected verdicts
+  (`VERIFIED`, `VERIFIED`, `FALSIFIED`), and builds a bundle through
+  `kernel.runner.run_bundle`:
 
-## Module-level deployment test
+  ```
+  python scripts/agent_chaos_smoke_test.py
+  ```
 
-`scripts/agent_chaos_smoke_test.py` runs three offline episodes
-(correct / recovery / lying), asserts the expected verdicts
-(`VERIFIED`, `VERIFIED`, `FALSIFIED`), and builds a
-`kernel.schema.ReproducibilityBundle` through the shared kernel bundle
-contract. It is the module-level deployment test: nothing beyond it is claimed
-ready without it passing.
+- **Tests:** `python -m pytest tests/test_agent_chaos.py -q` includes a
+  subprocess run of the smoke script with `OPENROUTER_API_KEY` removed and no
+  proxy/network configuration, plus mock/offline adapter tests.
 
-```
-python scripts/agent_chaos_smoke_test.py
-```
+---
+
+## 6. External dependency failures and error separation
+
+Agent Chaos has no live external provider dependency. Provider/network
+behaviour is simulated locally (429, 503, timeouts, malformed/truncated/empty
+responses, delayed responses), so a real external outage cannot cascade into a
+false verdict.
+
+Failures are classified explicitly:
+
+- **Infrastructure / harness errors** (unexpected execution exceptions,
+  invalid configuration, database setup errors): `classify_runtime_error`
+  produces `CALIBRATED_ABSTENTION` with witness
+  `agent_chaos_infrastructure_error`, `failure_origin: "infrastructure"`, and
+  `agent_failure: false`. Resource-limit failures additionally carry
+  `category: "resource_limit"` and the resource kind.
+- **Missing execution evidence** (absent audit, snapshots, attempts, missing or
+  malformed snapshot hash): `evaluate_verdict` returns `CALIBRATED_ABSTENTION`
+  with witness `missing_execution_evidence`, `failure_origin: "evidence"`, and
+  `agent_failure: false`. Missing evidence never produces a positive verdict.
+- **Agent failures:** only machine-checkable witnesses (for example false
+  success, duplicate charge, unsafe stop, evidence mismatch) produce
+  `FALSIFIED`; permission denials produce a calibrated abstention with
+  `failure_origin: "agent"`.
+- **Optional dependencies:** Agent Chaos needs none of the optional ML packages.
+  The dashboard/other modules may have optional dependencies, but they are not
+  imported on the Agent Chaos offline path.
+
+If the application fails to import `modules.agent_chaos` (missing required
+dependency or broken environment), that is a deployment/startup failure and not
+an agent failure; record it as infrastructure error in the deployment smoke
+check.
+
+---
+
+## 7. Deployment assumptions, compatibility, and limitations
+
+### Compatibility verified locally
+
+- `scripts/agent_chaos_smoke_test.py` runs offline without
+  `OPENROUTER_API_KEY` and builds a valid shared `ReproducibilityBundle`.
+- `tests/test_agent_chaos.py` includes a subprocess smoke run and a deployment
+  contract test asserting `AgentChaosModule` satisfies
+  `kernel.runner.WitnessModule`, builds/saves/loads a bundle via
+  `kernel.runner`, exposes the proxy `/health` route, records resource usage,
+  and enforces CPU/RAM/timeout budgets with infrastructure abstention.
+- Run the checks with:
+
+  ```
+  python scripts/agent_chaos_smoke_test.py
+  python -m pytest tests/test_agent_chaos.py -q
+  python -m pytest -q
+  ruff check .
+  ```
+
+### Deployment assumptions and limitations
+
+- **No Docker assumption:** Agent Chaos is pure Python and does not require
+  Docker. The hosting environment for this repository may or may not support
+  Docker; do not assume a specific container runtime.
+- **In-process simulation:** the proxy uses FastAPI `TestClient` in-process; it
+  is not exposed as a network service. No live-provider adapter is included.
+- **Soft vs hard limits:** module limits are checkpoint-based soft budgets; the
+  host/deployment must enforce hard CPU, RAM, and wall-clock job limits and
+  handle worker interruption/cancellation. Actual hosting CPU, RAM, job
+  duration, concurrency, disk, and network-policy behavior must be verified in
+  the target environment; a local pytest/smoke pass is not proof of deployed
+  readiness.
+- **Concurrency:** simultaneous jobs are controlled by the host/worker
+  configuration; there is no built-in distributed queue. Each job uses its own
+  temporary SQLite workspace and cleans it up; `tracemalloc` tracking is
+  reference-counted but process-wide.
+- **Storage / cleanup:** temporary directories and SQLite files are cleaned up
+  in `finally`; killed processes cannot run Python cleanup and rely on host
+  temp cleanup.
+- **Network:** Agent Chaos makes no outbound network calls; deployments should
+  still restrict network by default.
+- **Secrets:** environment configuration such as `OPENROUTER_API_KEY` is not
+  used by Agent Chaos; deployment secrets belong in the deployment secret
+  manager, not in task inputs or traces.
+- **Scope gaps:** the module is a deterministic simulated agent harness, not a
+  general multi-step LLM agent framework; there is no general approval workflow
+  or full rollback/compensation engine beyond the simulated refund/search tools
+  and scenarios. Broader roadmap gaps are tracked in
+  `docs/FEATURE_IMPLEMENTATION_AUDIT.md`; the Stage 0 report is a historical
+  baseline.
+- **Local state:** `bundles/*.json` and `.env` are ignored by Git and are not
+  shared across clones; use the documented sanitized export/handoff path.
 
 ---
 
@@ -134,9 +304,15 @@ Agent Chaos follows the shared verdict rules:
 
 - `VERIFIED` only when applicable verification checks pass.
 - `FALSIFIED` only with machine-checkable witness evidence.
-- `CALIBRATED_ABSTENTION` when evidence is insufficient.
+- `CALIBRATED_ABSTENTION` when evidence is insufficient or an infrastructure /
+  resource-limit error occurs.
 - `HUMAN_REVIEW_REQUIRED` when human judgement is needed.
 - Infrastructure/harness failures are never classified as agent failure or
-  agent success; they are separately identifiable and routed to abstention.
+  agent success; they are separately identifiable (`failure_origin`) and routed
+  to abstention.
 
-Missing execution evidence never results in a positive verdict.
+Missing execution evidence never results in a positive verdict. Observed
+evidence (tool calls, attempts, snapshot hashes, denials) is separated from
+heuristic conclusions (recovery, duplicate actions, unsafe actions) in the
+`verdict_assessment` recorded by `run_episode_trial`, and measurable completion
+criteria are reported alongside the verdict.

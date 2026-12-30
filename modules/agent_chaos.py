@@ -21,12 +21,14 @@ import base64
 import hashlib
 import json
 import math
+import os
 import random
 import re
 import sqlite3
 import tempfile
 import threading
 import time
+import tracemalloc
 import uuid
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import closing
@@ -76,7 +78,221 @@ MAX_RETRIES = 3
 #: Base delay in seconds for exponential backoff between retries.
 BACKOFF_BASE_S = 0.5
 
+#: Default per-episode resource budgets. Deployments can override these with
+#: environment variables documented in ``docs/AGENT_CHAOS.md``.
+DEFAULT_TIMEOUT_S = 60.0
+DEFAULT_CPU_LIMIT_S = 30.0
+DEFAULT_MEMORY_LIMIT_MB = 512.0
+ENV_TIMEOUT_S = "AGENT_CHAOS_TIMEOUT_S"
+ENV_CPU_LIMIT_S = "AGENT_CHAOS_CPU_S"
+ENV_MEMORY_LIMIT_MB = "AGENT_CHAOS_MEMORY_MB"
+
 ToolHandler = Callable[[dict[str, Any]], Any]
+
+
+class ExecutionLimitExceeded(RuntimeError):
+    """Raised when an episode exceeds its configured resource budget.
+
+    Resource exhaustion is an infrastructure/limit outcome, never evidence of an
+    agent failure or success. :func:`run_episode_trial` converts it to a
+    calibrated abstention with an infrastructure-origin witness.
+    """
+
+    def __init__(self, kind: str, *, limit: float, used: float, stage: str) -> None:
+        self.kind = kind
+        self.limit = float(limit)
+        self.used = float(used)
+        self.stage = stage
+        super().__init__(
+            f"agent chaos {kind} limit exceeded at {stage}: "
+            f"used={used:.3f} limit={limit:.3f}"
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "resource": self.kind,
+            "limit": self.limit,
+            "used": self.used,
+            "stage": self.stage,
+        }
+
+
+@dataclass(frozen=True)
+class ExecutionLimits:
+    """Configurable per-episode CPU, RAM, and wall-clock limits.
+
+    The module enforces soft budgets at deterministic safe checkpoints (episode
+    start/end, each tool call, and delayed-response sleeps). Hosting platforms
+    should additionally apply hard process/container limits for pre-emptive
+    enforcement.
+    """
+
+    timeout_s: float = DEFAULT_TIMEOUT_S
+    cpu_s: float = DEFAULT_CPU_LIMIT_S
+    memory_mb: float = DEFAULT_MEMORY_LIMIT_MB
+
+    def __post_init__(self) -> None:
+        for field_name in ("timeout_s", "cpu_s", "memory_mb"):
+            value = getattr(self, field_name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(float(value))
+                or float(value) <= 0
+            ):
+                raise ValueError(f"{field_name} must be a positive finite number")
+
+    @classmethod
+    def from_env(
+        cls, env: Mapping[str, str] | None = None
+    ) -> ExecutionLimits:
+        """Read limits from environment variables, falling back to defaults."""
+
+        values = os.environ if env is None else env
+
+        def _read(name: str, default: float) -> float:
+            raw = values.get(name)
+            if raw is None or str(raw).strip() == "":
+                return default
+            try:
+                parsed = float(raw)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(f"{name} must be a positive number") from exc
+            if not math.isfinite(parsed) or parsed <= 0:
+                raise ValueError(f"{name} must be a positive number")
+            return parsed
+
+        return cls(
+            timeout_s=_read(ENV_TIMEOUT_S, DEFAULT_TIMEOUT_S),
+            cpu_s=_read(ENV_CPU_LIMIT_S, DEFAULT_CPU_LIMIT_S),
+            memory_mb=_read(ENV_MEMORY_LIMIT_MB, DEFAULT_MEMORY_LIMIT_MB),
+        )
+
+    def to_dict(self) -> dict[str, float]:
+        return {
+            "timeout_s": float(self.timeout_s),
+            "cpu_s": float(self.cpu_s),
+            "memory_mb": float(self.memory_mb),
+        }
+
+
+def _monotonic_clock() -> float:
+    return time.perf_counter()
+
+
+def _cpu_clock() -> float:
+    return time.process_time()
+
+
+def _memory_probe() -> int:
+    if not tracemalloc.is_tracing():
+        return 0
+    current, _ = tracemalloc.get_traced_memory()
+    return int(current)
+
+
+_TRACEMALLOC_LOCK = threading.Lock()
+_TRACEMALLOC_USERS = 0
+_TRACEMALLOC_STARTED_BY_US = False
+
+
+def _acquire_memory_tracking() -> None:
+    global _TRACEMALLOC_USERS, _TRACEMALLOC_STARTED_BY_US
+    with _TRACEMALLOC_LOCK:
+        if not tracemalloc.is_tracing():
+            tracemalloc.start()
+            _TRACEMALLOC_STARTED_BY_US = True
+        _TRACEMALLOC_USERS += 1
+
+
+def _release_memory_tracking() -> None:
+    global _TRACEMALLOC_USERS, _TRACEMALLOC_STARTED_BY_US
+    with _TRACEMALLOC_LOCK:
+        _TRACEMALLOC_USERS = max(0, _TRACEMALLOC_USERS - 1)
+        if _TRACEMALLOC_USERS == 0 and _TRACEMALLOC_STARTED_BY_US:
+            if tracemalloc.is_tracing():
+                tracemalloc.stop()
+            _TRACEMALLOC_STARTED_BY_US = False
+
+
+class _RunBudget:
+    """Tracks wall-clock, CPU, and traced memory usage for one episode."""
+
+    def __init__(self, limits: ExecutionLimits) -> None:
+        self.limits = limits
+        self._wall_started = _monotonic_clock()
+        self._cpu_started = _cpu_clock()
+        _acquire_memory_tracking()
+        self._memory_baseline = _memory_probe()
+        self.peak_memory_bytes = 0
+        self._closed = False
+
+    def elapsed_s(self) -> float:
+        return max(0.0, _monotonic_clock() - self._wall_started)
+
+    def cpu_used_s(self) -> float:
+        return max(0.0, _cpu_clock() - self._cpu_started)
+
+    def memory_used_bytes(self) -> int:
+        used = max(0, _memory_probe() - self._memory_baseline)
+        if used > self.peak_memory_bytes:
+            self.peak_memory_bytes = used
+        return used
+
+    def remaining_s(self) -> float:
+        return max(0.0, float(self.limits.timeout_s) - self.elapsed_s())
+
+    def check(self, stage: str = "execution") -> None:
+        elapsed = self.elapsed_s()
+        if elapsed > self.limits.timeout_s:
+            raise ExecutionLimitExceeded(
+                "timeout",
+                limit=self.limits.timeout_s,
+                used=elapsed,
+                stage=stage,
+            )
+        cpu = self.cpu_used_s()
+        if cpu > self.limits.cpu_s:
+            raise ExecutionLimitExceeded(
+                "cpu",
+                limit=self.limits.cpu_s,
+                used=cpu,
+                stage=stage,
+            )
+        memory = self.memory_used_bytes()
+        memory_limit = float(self.limits.memory_mb) * 1024 * 1024
+        if memory > memory_limit:
+            raise ExecutionLimitExceeded(
+                "memory",
+                limit=memory_limit,
+                used=float(memory),
+                stage=stage,
+            )
+
+    def check_delay(self, delay_s: float, stage: str = "delayed_response") -> None:
+        self.check(stage)
+        if delay_s > self.remaining_s():
+            raise ExecutionLimitExceeded(
+                "timeout",
+                limit=self.limits.timeout_s,
+                used=self.elapsed_s() + delay_s,
+                stage=stage,
+            )
+
+    def snapshot(self) -> dict[str, Any]:
+        self.memory_used_bytes()
+        return {
+            "wall_ms": round(self.elapsed_s() * 1000, 3),
+            "cpu_ms": round(self.cpu_used_s() * 1000, 3),
+            "peak_memory_bytes": self.peak_memory_bytes,
+            "limits": self.limits.to_dict(),
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        _release_memory_tracking()
 
 
 # ---------------------------------------------------------------------------
@@ -801,6 +1017,7 @@ def create_proxy_app(
     seed: int | None = None,
     correlation_id: str | None = None,
     permission_registry: PermissionRegistry | None = None,
+    budget: _RunBudget | None = None,
 ) -> FastAPI:
     """Build a FastAPI proxy that injects scheduled faults before/after tools.
 
@@ -832,6 +1049,9 @@ def create_proxy_app(
         handler = state.handlers.get(tool_name)
         if handler is None:
             raise HTTPException(status_code=404, detail=f"unknown tool: {tool_name}")
+
+        if budget is not None:
+            budget.check(f"tool:{tool_name}:start")
 
         try:
             raw_payload = await request.json()
@@ -916,6 +1136,8 @@ def create_proxy_app(
             }
             kwargs.update(extra)
             state.record(**kwargs)
+            if budget is not None:
+                budget.check(f"tool:{tool_name}:complete")
 
         if fault == "rate_limit_429":
             _record(upstream_called=False, status_code=429)
@@ -976,6 +1198,8 @@ def create_proxy_app(
         if fault == "delayed_response":
             delay = spec.delay_s if spec is not None else 0.0
             if delay:
+                if budget is not None:
+                    budget.check_delay(delay, f"tool:{tool_name}:delayed_response")
                 time.sleep(delay)
             try:
                 result = handler(payload)
@@ -2667,6 +2891,7 @@ def run_episode(
     correlation_id: str | None = None,
     adapter_name: str = "pilot",
     permitted_tools: Sequence[str] | None = None,
+    limits: ExecutionLimits | None = None,
 ) -> EpisodeResult:
     """Run one chaos episode against a SQLite truth database.
 
@@ -2675,8 +2900,11 @@ def run_episode(
     ``agent_policy``. ``policy`` and ``fault_plan`` exist for tests/experiments.
     ``fault_scenario`` expands to a saved fault plan; ``seed``, ``run_id``, and
     ``correlation_id`` are stamped on the proxy for reproducible, traceable runs.
+    ``limits`` bounds wall-clock, CPU, and traced memory usage; when omitted,
+    limits are read from the deployment environment.
     """
 
+    resolved_limits = limits if limits is not None else ExecutionLimits.from_env()
     task_id = str(task.get("task_id", "agent-episode"))
     if adapter_name not in {"pilot", "mock"}:
         raise ValueError(f"unknown agent adapter: {adapter_name!r}")
@@ -2716,7 +2944,10 @@ def run_episode(
     else:
         resolved_db_path = Path(db_path)
 
+    budget: _RunBudget | None = None
     try:
+        budget = _RunBudget(resolved_limits)
+        budget.check("episode_start")
         create_episode_database(resolved_db_path)
         handlers = _make_pilot_handlers(resolved_db_path)
         if tool not in handlers:
@@ -2744,6 +2975,7 @@ def run_episode(
             seed=seed,
             correlation_id=correlation_id,
             permission_registry=permission_registry,
+            budget=budget,
         )
         sleeps: list[float] = []
         started_at = time.perf_counter()
@@ -2765,6 +2997,7 @@ def run_episode(
                     sleep=sleeps,
                     max_retries=MAX_RETRIES,
                 )
+            budget.check("episode_executed")
             proxy = client.app.state.proxy
             proxy_audit = [dict(entry) for entry in proxy.audit]
             trace_truncated = proxy.truncated
@@ -2773,6 +3006,8 @@ def run_episode(
         model_output["backoff_sleeps"] = sleeps
         model_output["permission_denials"] = list(permission_registry.denials)
         after = snapshot_database(resolved_db_path)
+        budget.check("episode_complete")
+        resource_usage = budget.snapshot()
         model_output.update(
             {
                 "task_id": task_id,
@@ -2786,6 +3021,7 @@ def run_episode(
                 ],
                 "trace_truncated": trace_truncated,
                 "trace_dropped": trace_dropped,
+                "resource_usage": resource_usage,
                 "db_before": before.to_dict(),
                 "db_after": after.to_dict(),
                 "proxy_audit": proxy_audit,
@@ -2815,6 +3051,8 @@ def run_episode(
     finally:
         if temp_ctx is not None:
             temp_ctx.cleanup()
+        if budget is not None:
+            budget.close()
 
 
 @dataclass(frozen=True)
@@ -3057,17 +3295,29 @@ def classify_runtime_error(
     deterministic tier-0 witness and never raised out of :func:`run_trial`.
     """
 
+    payload: dict[str, Any] = {
+        "error_type": type(exc).__name__,
+        "message": sanitize_payload(str(exc)),
+        "stage": "execution",
+        "category": "infrastructure_error",
+        "failure_origin": "infrastructure",
+        "agent_failure": False,
+    }
+    if isinstance(exc, ExecutionLimitExceeded):
+        payload.update(
+            {
+                "category": "resource_limit",
+                "resource": exc.kind,
+                "limit": exc.limit,
+                "used": exc.used,
+                "limit_stage": exc.stage,
+                "stage": "resource_limit",
+            }
+        )
     return Verdict.CALIBRATED_ABSTENTION, WitnessEvidence(
         witness_type="agent_chaos_infrastructure_error",
         deterministic_tier=0,
-        payload={
-            "error_type": type(exc).__name__,
-            "message": sanitize_payload(str(exc)),
-            "stage": "execution",
-            "category": "infrastructure_error",
-            "failure_origin": "infrastructure",
-            "agent_failure": False,
-        },
+        payload=payload,
     )
 
 
@@ -3607,6 +3857,7 @@ def run_episode_trial(
     db_path: str | Path | None = None,
     adapter_name: str = "pilot",
     permitted_tools: Sequence[str] | None = None,
+    limits: ExecutionLimits | None = None,
 ) -> tuple[EpisodeResult | None, TrialOutcome]:
     """Run one episode and return its detailed trace with the shared outcome."""
 
@@ -3641,6 +3892,7 @@ def run_episode_trial(
             run_id=f"{task.get('task_id', 'agent-episode')}-{trial_index}-{seed}",
             adapter_name=adapter_name,
             permitted_tools=permitted_tools,
+            limits=limits,
         )
     except Exception as exc:  # infrastructure/harness failure -> abstain, never falsify
         verdict, witness = classify_runtime_error(exc)
@@ -3682,6 +3934,7 @@ def run_trial(
     db_path: str | Path | None = None,
     adapter_name: str = "pilot",
     permitted_tools: Sequence[str] | None = None,
+    limits: ExecutionLimits | None = None,
 ) -> TrialOutcome:
     """Run one chaos-agent trial for ``task`` and return a schema outcome."""
     _, outcome = run_episode_trial(
@@ -3692,6 +3945,7 @@ def run_trial(
         db_path=db_path,
         adapter_name=adapter_name,
         permitted_tools=permitted_tools,
+        limits=limits,
     )
     return outcome
 
@@ -3704,6 +3958,7 @@ def run_k_trials(
     db_path: str | Path | None = None,
     adapter_name: str = "pilot",
     permitted_tools: Sequence[str] | None = None,
+    limits: ExecutionLimits | None = None,
 ) -> list[TrialOutcome]:
     """Run ``k`` trials of ``task`` for seeds ``base_seed .. base_seed + k - 1``.
 
@@ -3721,6 +3976,7 @@ def run_k_trials(
             db_path=db_path,
             adapter_name=adapter_name,
             permitted_tools=permitted_tools,
+            limits=limits,
         )
         for index in range(k)
     ]
@@ -3787,12 +4043,14 @@ class AgentChaosModule:
         db_path: str | Path | None = None,
         adapter_name: str = "pilot",
         permitted_tools: Sequence[str] | None = None,
+        limits: ExecutionLimits | None = None,
     ) -> None:
         self.db_path = db_path
         self.adapter_name = adapter_name
         self.permitted_tools = (
             tuple(permitted_tools) if permitted_tools is not None else None
         )
+        self.limits = limits
         self.last_episodes: list[EpisodeResult | None] = []
 
     def run_trial(
@@ -3811,6 +4069,7 @@ class AgentChaosModule:
             db_path=self.db_path,
             adapter_name=self.adapter_name,
             permitted_tools=self.permitted_tools,
+            limits=self.limits,
         )
         self.last_episodes.append(episode)
         return outcome

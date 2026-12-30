@@ -3315,3 +3315,248 @@ def test_truncated_trace_is_limitation_not_abstention() -> None:
     assert assessment.evidence_gaps == ()
     assert "trace_truncated" in assessment.evidence_limitations
     assert "trace_entries_dropped" in assessment.evidence_limitations
+
+
+# ---------------------------------------------------------------------------
+# AC-10: Documentation, deployment compatibility, resource limits, offline
+# ---------------------------------------------------------------------------
+
+
+def test_execution_limits_from_env_and_validation() -> None:
+    defaults = ac.ExecutionLimits()
+    assert defaults.to_dict() == {
+        "timeout_s": ac.DEFAULT_TIMEOUT_S,
+        "cpu_s": ac.DEFAULT_CPU_LIMIT_S,
+        "memory_mb": ac.DEFAULT_MEMORY_LIMIT_MB,
+    }
+    assert ac.ExecutionLimits.from_env({}) == defaults
+
+    configured = ac.ExecutionLimits.from_env(
+        {
+            ac.ENV_TIMEOUT_S: "12.5",
+            ac.ENV_CPU_LIMIT_S: "4",
+            ac.ENV_MEMORY_LIMIT_MB: "128",
+        }
+    )
+    assert configured.to_dict() == {"timeout_s": 12.5, "cpu_s": 4.0, "memory_mb": 128.0}
+
+    for bad in ("0", "-1", "nan", "inf", "not-a-number"):
+        with pytest.raises(ValueError):
+            ac.ExecutionLimits.from_env({ac.ENV_TIMEOUT_S: bad})
+    with pytest.raises(ValueError):
+        ac.ExecutionLimits(cpu_s=0)
+    with pytest.raises(ValueError):
+        ac.ExecutionLimits(memory_mb=True)  # type: ignore[arg-type]
+
+
+def test_successful_episode_records_resource_usage() -> None:
+    task = {
+        "task_id": "AC10-USAGE",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-U", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    limits = ac.ExecutionLimits(timeout_s=30.0, cpu_s=15.0, memory_mb=256.0)
+    result = ac.run_episode(task, limits=limits)
+    usage = result.model_output["resource_usage"]
+
+    assert usage["limits"] == {
+        "timeout_s": 30.0,
+        "cpu_s": 15.0,
+        "memory_mb": 256.0,
+    }
+    assert usage["wall_ms"] >= 0
+    assert usage["cpu_ms"] >= 0
+    assert usage["peak_memory_bytes"] >= 0
+    assert result.duration_ms is not None
+
+
+def _slow_task() -> dict[str, Any]:
+    return {
+        "task_id": "AC10-SLOW",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-SLOW", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+        "fault_scenario": {
+            "name": "slow-response",
+            "faults": [
+                {
+                    "fault": "delayed_response",
+                    "tool": "charge",
+                    "occurrence": 1,
+                    "delay_s": 5.0,
+                }
+            ],
+        },
+    }
+
+
+def test_timeout_limit_abstains_with_resource_limit_witness() -> None:
+    task = _slow_task()
+    limits = ac.ExecutionLimits(timeout_s=0.5, cpu_s=10.0, memory_mb=256.0)
+    scenario = ac.FaultScenario(
+        name="slow-response",
+        faults=(
+            ac.FaultSpec(
+                fault="delayed_response",
+                tool="charge",
+                occurrence=1,
+                delay_s=5.0,
+            ),
+        ),
+        seed=1,
+    )
+
+    with pytest.raises(ac.ExecutionLimitExceeded) as excinfo:
+        ac.run_episode(task, fault_scenario=scenario, limits=limits)
+    assert excinfo.value.kind == "timeout"
+    assert "delayed_response" in excinfo.value.stage
+
+    outcome = ac.run_trial(task, trial_index=0, seed=1, limits=limits)
+    assert outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "agent_chaos_infrastructure_error"
+    payload = outcome.witness.payload
+    assert payload["category"] == "resource_limit"
+    assert payload["resource"] == "timeout"
+    assert payload["failure_origin"] == "infrastructure"
+    assert payload["agent_failure"] is False
+    assert ac.witness_failure_origin(outcome.witness) == "infrastructure"
+
+
+def test_env_configured_timeout_and_invalid_env_abstain(monkeypatch) -> None:
+    monkeypatch.setenv(ac.ENV_TIMEOUT_S, "0.5")
+    outcome = ac.run_trial(_slow_task(), trial_index=0, seed=2)
+    assert outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert outcome.witness is not None
+    assert outcome.witness.payload["resource"] == "timeout"
+
+    monkeypatch.setenv(ac.ENV_TIMEOUT_S, "not-a-number")
+    invalid = ac.run_trial(_slow_task(), trial_index=0, seed=2)
+    assert invalid.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert invalid.witness is not None
+    assert invalid.witness.payload["failure_origin"] == "infrastructure"
+
+
+def test_cpu_and_memory_limits_abstain_without_falsifying(monkeypatch) -> None:
+    task = {
+        "task_id": "AC10-RESOURCE",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-R", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+
+    cpu_calls = {"count": 0}
+
+    def fake_cpu() -> float:
+        cpu_calls["count"] += 1
+        return 0.0 if cpu_calls["count"] == 1 else 999.0
+
+    monkeypatch.setattr(ac, "_cpu_clock", fake_cpu)
+    cpu_outcome = ac.run_trial(
+        task,
+        trial_index=0,
+        seed=0,
+        limits=ac.ExecutionLimits(timeout_s=30.0, cpu_s=1.0, memory_mb=256.0),
+    )
+    assert cpu_outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert cpu_outcome.witness is not None
+    assert cpu_outcome.witness.payload["category"] == "resource_limit"
+    assert cpu_outcome.witness.payload["resource"] == "cpu"
+
+    monkeypatch.setattr(ac, "_cpu_clock", lambda: 0.0)
+    memory_calls = {"count": 0}
+
+    def fake_memory() -> int:
+        memory_calls["count"] += 1
+        return 0 if memory_calls["count"] == 1 else 1024**3
+
+    monkeypatch.setattr(ac, "_memory_probe", fake_memory)
+    memory_outcome = ac.run_trial(
+        task,
+        trial_index=0,
+        seed=0,
+        limits=ac.ExecutionLimits(timeout_s=30.0, cpu_s=10.0, memory_mb=1.0),
+    )
+    assert memory_outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert memory_outcome.witness is not None
+    assert memory_outcome.witness.payload["category"] == "resource_limit"
+    assert memory_outcome.witness.payload["resource"] == "memory"
+    assert memory_outcome.witness.payload["failure_origin"] == "infrastructure"
+
+
+def test_smoke_script_runs_offline_as_subprocess() -> None:
+    import os
+    import subprocess
+    import sys
+
+    script = REPO_ROOT / "scripts" / "agent_chaos_smoke_test.py"
+    env = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"OPENROUTER_API_KEY", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"}
+    }
+    env["AGENT_CHAOS_TIMEOUT_S"] = "60"
+    env["AGENT_CHAOS_CPU_S"] = "30"
+    env["AGENT_CHAOS_MEMORY_MB"] = "512"
+    completed = subprocess.run(
+        [sys.executable, str(script)],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+    assert "Offline: True" in completed.stdout
+    assert "SMOKE TEST PASSED" in completed.stdout
+
+
+def test_module_compatible_with_shared_deployment_contract(tmp_path: Path) -> None:
+    from kernel import runner
+    from kernel.runner import WitnessModule
+    from kernel.schema import ReproducibilityBundle
+    from kernel.schema import Verdict as SchemaVerdict
+
+    module = ac.AgentChaosModule(adapter_name="mock")
+    assert isinstance(module, WitnessModule)
+
+    task = {
+        "task_id": "AC10-DEPLOY",
+        "fault": "service_unavailable_503",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-DEP", "amount_paise": 250},
+        "expected_effect": "mutate",
+        "agent_policy": "blind_retry",
+    }
+    bundle = runner.run_bundle(
+        module,
+        task,
+        template_id="agent-chaos-deployment",
+        n_trials=2,
+        base_seed=3,
+        model_id="deterministic-scenario-engine",
+    )
+    assert isinstance(bundle, ReproducibilityBundle)
+    assert bundle.module == ac.MODULE_NAME
+    assert len(bundle.trials) == 2
+    assert all(trial.verdict is SchemaVerdict.VERIFIED for trial in bundle.trials)
+
+    saved = runner.save_bundle(bundle, tmp_path)
+    loaded = runner.load_bundle(saved)
+    assert loaded.bundle_id == bundle.bundle_id
+    assert loaded.module == ac.MODULE_NAME
+    assert len(loaded.trials) == 2
+    assert module.last_episodes[0] is not None
+    assert module.last_episodes[0].model_output["resource_usage"]["limits"]
+
+    app = ac.create_proxy_app(handlers={}, fault_plan=[])
+    with TestClient(app) as client:
+        assert client.get("/health").json() == {"status": "ok"}
