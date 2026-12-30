@@ -22,6 +22,7 @@ import hashlib
 import json
 import math
 import random
+import re
 import sqlite3
 import tempfile
 import threading
@@ -112,6 +113,27 @@ _CREDENTIAL_KEYS = frozenset(
 #: Strings longer than this are truncated in stored traces.
 MAX_TRACE_STRING = 2000
 
+#: PII patterns redacted from string values inside traces, in addition to
+#: credential-key redaction. Mirrors kernel.signer so Agent Chaos and the shared
+#: kernel redact the same classes of sensitive data (email, PAN, phone, Aadhaar),
+#: but without requiring an HMAC salt so tracing never fails offline.
+_PII_PATTERN = re.compile(
+    r"(?P<EMAIL>(?<![\w.+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![\w-]))"
+    r"|(?P<PAN>(?<![A-Za-z0-9])(?i:[A-Z]{5}[0-9]{4}[A-Z])(?![A-Za-z0-9]))"
+    r"|(?P<PHONE>(?<![\dA-Za-z+])(?:\+91[\s-]?|0)?[6-9]\d{4}[\s-]?\d{5}(?!\d))"
+    r"|(?P<AADHAAR>(?<![\dA-Za-z+])[2-9]\d{3}[\s-]?\d{4}[\s-]?\d{4}(?![\dA-Za-z]))"
+)
+
+
+def _redact_pii_in_string(value: str) -> str:
+    """Redact PII matches inside a string, replacing each with its kind tag."""
+
+    def _replace(match: re.Match[str]) -> str:
+        kind = match.lastgroup or "PII"
+        return f"[REDACTED:{kind}]"
+
+    return _PII_PATTERN.sub(_replace, value)
+
 
 def sanitize_payload(value: Any) -> Any:
     """Redact credential-ish values and bound sizes for safe trace storage.
@@ -134,8 +156,8 @@ def sanitize_payload(value: Any) -> Any:
         return tuple(sanitize_payload(item) for item in value[:50])
     if isinstance(value, str):
         if len(value) > MAX_TRACE_STRING:
-            return value[:MAX_TRACE_STRING] + "[...truncated...]"
-        return value
+            value = value[:MAX_TRACE_STRING] + "[...truncated...]"
+        return _redact_pii_in_string(value)
     if isinstance(value, (bool, int, float)) or value is None:
         return value
     return str(value)
@@ -672,7 +694,7 @@ def create_proxy_app(
                         }
                     },
                 )
-            _record(upstream_called=True, status_code=200)
+            _record(upstream_called=True, status_code=200, response=result)
             if isinstance(result, Response):
                 return result
             return JSONResponse(status_code=200, content=result)
@@ -732,7 +754,7 @@ def create_proxy_app(
                 },
             )
 
-        _record(upstream_called=True, status_code=200, fault=None)
+        _record(upstream_called=True, status_code=200, fault=None, response=result)
         if isinstance(result, Response):
             return result
         return JSONResponse(status_code=200, content=result)

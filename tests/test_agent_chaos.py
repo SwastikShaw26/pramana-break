@@ -1131,6 +1131,59 @@ def test_trace_redacts_credential_keys() -> None:
     assert "sk-live-secret" not in str(entry)
 
 
+def test_trace_redacts_pii_values_beyond_credential_keys() -> None:
+    """PII inside non-credential keys and raw strings is still redacted."""
+
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True}
+
+    app = ac.create_proxy_app(
+        handlers={"charge": charge},
+        fault_plan=[ac.FaultSpec(fault="rate_limit_429", tool="charge", occurrence=1)],
+    )
+    client = TestClient(app)
+    client.post(
+        "/tools/charge",
+        json={
+            "order_id": "ORD-1",
+            "amount_paise": 100,
+            "customer_note": "Reach user@example.com; Aadhaar 2345 6789 0123; "
+            "PAN ABCDE1234F; phone +91 99999 99999",
+        },
+    )
+    entry = client.app.state.proxy.audit[0]
+    note = entry["request_args"]["customer_note"]
+
+    assert "user@example.com" not in note
+    assert "2345 6789 0123" not in note
+    assert "ABCDE1234F" not in note
+    assert "99999 99999" not in note
+    assert "[REDACTED:EMAIL]" in note
+    assert "[REDACTED:AADHAAR]" in note
+    assert "[REDACTED:PAN]" in note
+    assert "[REDACTED:PHONE]" in note
+    # Non-sensitive fields are preserved.
+    assert entry["request_args"]["order_id"] == "ORD-1"
+
+
+def test_trace_redacts_pii_in_tool_response() -> None:
+    """PII inside tool *responses* is redacted, not just request arguments."""
+
+    def charge(payload: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, "receipt": "emailed to user@example.com"}
+
+    app = ac.create_proxy_app(
+        handlers={"charge": charge},
+        fault_plan=[],
+    )
+    client = TestClient(app)
+    client.post("/tools/charge", json={"order_id": "ORD-2", "amount_paise": 100})
+    entry = client.app.state.proxy.audit[0]
+
+    assert "user@example.com" not in str(entry)
+    assert "[REDACTED:EMAIL]" in str(entry)
+
+
 def test_trace_entries_carry_run_id_and_timing() -> None:
     task = {
         "task_id": "TRACE-1",
