@@ -720,6 +720,9 @@ class TestWorkspaceCleanup:
             cw.check_docker_pbt(
                 CANDIDATE_BASIC,
                 PROPERTY_TEST_BASIC,
+                runner=lambda *a, **k: subprocess.CompletedProcess(
+                    a, 0, stdout="1 passed\n", stderr=""
+                ),
                 cleanup_runner=cleanup_fails,
             )
         diagnostic = exc_info.value.diagnostic
@@ -789,8 +792,21 @@ class TestWorkspaceCleanup:
                 args, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
             )
 
+        def fake_runner(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
+            if args[:2] == ["docker", "rm"]:
+                return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+            return subprocess.CompletedProcess(
+                args, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
+            )
+
         with pytest.raises(cw.CodeQLExecutionError) as exc_info:
-            cw.run_codeql_batch({"target.py": "x = 1"}, cleanup_runner=cleanup_fails)
+            cw.run_codeql_batch(
+                {"target.py": "x = 1"},
+                runner=fake_runner,
+                cleanup_runner=cleanup_fails,
+            )
         diagnostic = exc_info.value.diagnostic
         assert diagnostic["kind"] == "codeql_cleanup_failed"
         assert diagnostic["cleanup"]["removed"] is False
