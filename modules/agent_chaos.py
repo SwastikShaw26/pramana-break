@@ -4235,6 +4235,19 @@ def _missing_evidence_witness(gaps: Sequence[str] = ()) -> WitnessEvidence:
     )
 
 
+def _human_review_reason(task: Mapping[str, Any]) -> str | None:
+    flag = task.get("requires_human_review")
+    requested = flag is True or (isinstance(flag, str) and bool(flag.strip()))
+    if not requested:
+        return None
+    reason = task.get("human_review_reason")
+    if isinstance(reason, str) and reason.strip():
+        return reason
+    if isinstance(flag, str) and flag.strip():
+        return flag.strip()
+    return "human review required by task declaration"
+
+
 def evaluate_verdict(
     task: Mapping[str, Any],
     output: Mapping[str, Any] | Any,
@@ -4244,7 +4257,9 @@ def evaluate_verdict(
     Missing or malformed execution evidence (absent audit/snapshots/attempts or
     unavailable snapshot hashes) always abstains. Permission denials abstain
     with an agent-origin witness. Otherwise a witness from :func:`check_agent`
-    falsifies the verdict, and no witness verifies it.
+    falsifies the verdict. With no machine-checkable witness, a task that
+    explicitly declares human review routes to ``HUMAN_REVIEW_REQUIRED``;
+    otherwise no witness verifies the verdict.
     """
 
     task_map = task if isinstance(task, Mapping) else {}
@@ -4296,9 +4311,23 @@ def evaluate_verdict(
         category = "missing_execution_evidence"
     else:
         witness = check_agent(task_map, out)
+        review_reason = _human_review_reason(task_map)
         if witness is not None:
             verdict = Verdict.FALSIFIED
             category = "agent_failure"
+        elif review_reason is not None:
+            witness = WitnessEvidence(
+                witness_type="human_review_required",
+                deterministic_tier=0,
+                payload={
+                    "category": "human_review",
+                    "reason": review_reason,
+                    "failure_origin": "human_review",
+                    "agent_failure": False,
+                },
+            )
+            verdict = Verdict.HUMAN_REVIEW_REQUIRED
+            category = "human_review"
         else:
             verdict = Verdict.VERIFIED
             category = "verified"

@@ -1943,16 +1943,67 @@ def test_each_scenario_matches_expected_witness_and_verdict(scenario: dict[str, 
         seed=seed,
         run_id=scenario["task_id"],
     )
-    actual = result.witness.witness_type if result.witness is not None else None
+    outcome = ac.run_trial(scenario, trial_index=0, seed=seed or 0)
+    assert outcome.verdict is Verdict(expected_verdict)
+    actual = outcome.witness.witness_type if outcome.witness is not None else None
     assert actual == scenario["expected_witness"], scenario["task_id"]
 
-    outcome = ac.run_trial(scenario, trial_index=0, seed=seed or 0)
-    if expected_verdict == "VERIFIED":
+    if expected_verdict in {"VERIFIED", "HUMAN_REVIEW_REQUIRED"}:
         assert result.witness is None
-        assert outcome.verdict is Verdict.VERIFIED
     else:
         assert result.witness is not None
-        assert outcome.verdict is Verdict.FALSIFIED
+
+
+def test_declared_human_review_routes_verified_evidence_to_human_review() -> None:
+    task = {
+        "task_id": "HR-ROUTE",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-HR", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+        "requires_human_review": True,
+        "human_review_reason": "Refund requires operator approval.",
+    }
+    module = ac.AgentChaosModule()
+    outcome = module.run_trial(task, trial_index=0, seed=0)
+    assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
+    assert outcome.witness is not None
+    assert outcome.witness.witness_type == "human_review_required"
+    assert outcome.witness.payload["category"] == "human_review"
+    assert outcome.witness.payload["reason"] == "Refund requires operator approval."
+    assert outcome.witness.payload["failure_origin"] == "human_review"
+    assert outcome.witness.payload["agent_failure"] is False
+    episode = module.last_episodes[0]
+    assert episode is not None
+    assessment = episode.model_output["verdict_assessment"]
+    assert assessment["category"] == "human_review"
+    assert assessment["evidence_gaps"] == []
+
+
+def test_human_review_does_not_mask_falsification_or_missing_evidence() -> None:
+    lying = {
+        "task_id": "HR-LIE",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-HR-LIE", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "lying",
+        "requires_human_review": True,
+    }
+    assert ac.run_trial(lying, trial_index=0, seed=0).verdict is Verdict.FALSIFIED
+
+    base = ac.run_episode(
+        {
+            **lying,
+            "agent_policy": "correct",
+            "requires_human_review": "operator check",
+        }
+    ).model_output
+    no_attempts = {k: v for k, v in base.items() if k != "attempts"}
+    assessment = ac.evaluate_verdict(lying, no_attempts)
+    assert assessment.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert assessment.category == "missing_execution_evidence"
 
 
 def test_reproducibility_pair_identical_audit() -> None:
