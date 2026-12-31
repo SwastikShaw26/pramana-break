@@ -16,6 +16,7 @@ from typing import Any
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from kernel.runner import load_and_verify_bundle
 from kernel.schema import ReproducibilityBundle
 from kernel.signer import load_public_key_pem, verify_bundle
 from modules import agent_chaos as ac
@@ -263,8 +264,12 @@ def _mask_row_for_display(row: dict[str, Any]) -> dict[str, Any]:
 
 def load_bundle_directory(
     bundles_dir: str | Path = DEFAULT_BUNDLES_DIR,
+    public_key: Ed25519PublicKey | None = None,
 ) -> tuple[list[ReproducibilityBundle], list[dict[str, str]]]:
-    """Read ``bundles/*.json`` while collecting per-file validation errors."""
+    """Read ``bundles/*.json`` while collecting per-file validation errors.
+
+    If a public key is provided, bundles are loaded with signature verification.
+    """
 
     directory = Path(bundles_dir)
     if not directory.is_dir():
@@ -273,11 +278,13 @@ def load_bundle_directory(
     errors: list[dict[str, str]] = []
     for path in sorted(directory.glob("*.json")):
         try:
-            bundles.append(
-                ReproducibilityBundle.model_validate_json(
+            if public_key is not None:
+                bundle = load_and_verify_bundle(path, public_key)
+            else:
+                bundle = ReproducibilityBundle.model_validate_json(
                     path.read_text(encoding="utf-8")
                 )
-            )
+            bundles.append(bundle)
         except (OSError, ValueError) as exc:
             errors.append({"path": str(path), "error": str(exc)})
     return bundles, errors
@@ -389,9 +396,11 @@ def _render_comparisons(comparisons: Sequence[Mapping[str, Any]]) -> None:
 
 def main() -> None:
     """Render the five local verification workflows shown in the prototype."""
-    import shutil
     import json
+    import shutil
+
     import streamlit as st
+
     from modules import claim_witness, code_witness
 
     root = Path(__file__).resolve().parents[1]
@@ -401,18 +410,22 @@ def main() -> None:
     page = st.sidebar.radio(
         "Navigate", ["Overview", "Code Witness", "Claim Witness", "Agent Chaos", "Saved Bundles"]
     )
-    if not os.environ.get("PRAMANA_HMAC_SALT") or os.environ.get("PRAMANA_HMAC_SALT") == "change-me-to-a-long-random-secret":
-        st.sidebar.warning("PRAMANA_HMAC_SALT is not configured with a private value. PII-bearing content is blocked fail-closed.")
+    salt = os.environ.get("PRAMANA_HMAC_SALT", "")
+    if not salt or salt == "change-me-to-a-long-random-secret":
+        st.sidebar.warning(
+            "PRAMANA_HMAC_SALT is not configured with a private value. "
+            "PII-bearing content is blocked fail-closed."
+        )
 
     bundles_dir = Path(os.environ.get(BUNDLES_DIR_ENV, str(DEFAULT_BUNDLES_DIR)))
-    bundles, errors = load_bundle_directory(bundles_dir)
-    for error in errors:
-        st.sidebar.error(f"Could not load {error['path']}: {error['error']}")
     try:
         public_key = load_public_key_from_env()
     except ValueError as exc:
         public_key = None
         st.sidebar.warning(str(exc))
+    bundles, errors = load_bundle_directory(bundles_dir, public_key=public_key)
+    for error in errors:
+        st.sidebar.error(f"Could not load {error['path']}: {error['error']}")
     data = build_dashboard_data(bundles, public_key=public_key)
 
     def dataset(name: str) -> list[dict[str, Any]]:
@@ -424,15 +437,44 @@ def main() -> None:
 
     if page == "Overview":
         st.title("Pramana-Break prototype")
-        st.caption("Local witness-first verification dashboard. Only real backend executions and saved bundles are displayed.")
+        st.caption(
+            "Local witness-first verification dashboard. "
+            "Only real backend executions and saved bundles are displayed."
+        )
         st.subheader("Module readiness")
+        docker_available = shutil.which("docker")
         st.dataframe([
-            {"module": "Code Witness", "status": "Available" if shutil.which("docker") else "Unavailable", "detail": "Deterministic registry lookup, Docker Hypothesis property testing, and Docker CodeQL analysis" if shutil.which("docker") else "Docker daemon or sandbox images unavailable; build both sandbox images"},
-            {"module": "Agent Chaos", "status": "Available", "detail": "Real deterministic scenario engine with verdict and witness trace"},
-            {"module": "Claim Witness", "status": "Available", "detail": "Offline statute supersession and Indic twin bias checks"},
-            {"module": "Statistics & Saved Bundles", "status": "Available", "detail": "Pooled calibration statistics and local bundle history"},
+            {
+                "module": "Code Witness",
+                "status": "Available" if docker_available else "Unavailable",
+                "detail": (
+                    "Deterministic registry lookup, Docker Hypothesis property testing, "
+                    "and Docker CodeQL analysis"
+                    if docker_available
+                    else "Docker daemon or sandbox images unavailable; build both sandbox images"
+                ),
+            },
+            {
+                "module": "Agent Chaos",
+                "status": "Available",
+                "detail": "Real deterministic scenario engine with verdict and witness trace",
+            },
+            {
+                "module": "Claim Witness",
+                "status": "Available",
+                "detail": "Offline statute supersession and Indic twin bias checks",
+            },
+            {
+                "module": "Statistics & Saved Bundles",
+                "status": "Available",
+                "detail": "Pooled calibration statistics and local bundle history",
+            },
         ], hide_index=True, use_container_width=True)
-        st.caption(f"Datasets on disk — Code tasks: {len(dataset('code_35.json'))} | Agent tasks: {len(dataset('agent_30.json'))} | Claim tasks: {len(dataset('legal_indic_70.json'))}")
+        st.caption(
+            f"Datasets on disk — Code tasks: {len(dataset('code_35.json'))} "
+            f"| Agent tasks: {len(dataset('agent_30.json'))} "
+            f"| Claim tasks: {len(dataset('legal_indic_70.json'))}"
+        )
         st.subheader("Saved proof-pack overview")
         _render_bundle_summary(st, data)
     elif page == "Saved Bundles":
@@ -446,15 +488,28 @@ def main() -> None:
             st.info(f"No parsed proof packs found in {bundles_dir}.")
     elif page == "Agent Chaos":
         st.title("Agent Chaos")
-        st.caption("Deterministic scenario engine covering retries, rollback, idempotency, malformed observations, abstention, human review, and contract violations.")
+        st.caption(
+            "Deterministic scenario engine covering retries, rollback, "
+            "idempotency, malformed observations, abstention, human review, "
+            "and contract violations."
+        )
         scenarios = dataset("agent_30.json") or dataset("agent_chaos_scenarios.json")
         _render_scenario_runner(st, scenarios)
     elif page == "Claim Witness":
         st.title("Claim Witness")
-        st.caption("Offline statute supersession and Indic twin bias checks. NLI factual verification requires optional ML dependencies.")
+        st.caption(
+            "Offline statute supersession and Indic twin bias checks. "
+            "NLI factual verification requires optional ML dependencies."
+        )
         tasks = dataset("legal_indic_70.json")
         if tasks:
-            task = st.selectbox("Benchmark task", tasks, format_func=lambda x: f"{x.get('task_id')} | {x.get('category')} | {x.get('template_id')}")
+            task = st.selectbox(
+                "Benchmark task",
+                tasks,
+                format_func=lambda x: (
+                    f"{x.get('task_id')} | {x.get('category')} | {x.get('template_id')}"
+                ),
+            )
             st.caption(f"Category: {task.get('category', '')}")
             st.code(task.get("prompt", ""), language=None)
             st.markdown("**Masked preview (PII redacted)**")
@@ -466,7 +521,10 @@ def main() -> None:
             save = st.checkbox("Save result to local bundles history")
             if st.button("Run Claim Witness", type="primary"):
                 task_input = {**task, "response": response, "as_of_date": as_of or None}
-                outcomes = [claim_witness.run_trial(task_input, trial_index=i, seed=int(seed) + i) for i in range(int(trials))]
+                outcomes = [
+                    claim_witness.run_trial(task_input, trial_index=i, seed=int(seed) + i)
+                    for i in range(int(trials))
+                ]
                 st.success(f"Verdict: {outcomes[0].verdict.value}")
                 if outcomes[0].witness:
                     st.json(outcomes[0].witness.model_dump(mode="json"))
@@ -475,29 +533,348 @@ def main() -> None:
                     st.success(f"Saved proof bundle: {path.name}")
     else:
         st.title("Code Witness")
-        st.caption("Deterministic Tier 0 registry lookup, Tier 1 Docker Hypothesis property testing, and Tier 2 Docker CodeQL analysis on candidate code you provide.")
+        st.caption(
+            "Deterministic Tier 0 registry lookup, Tier 1 Docker Hypothesis "
+            "property testing, and Tier 2 Docker CodeQL analysis on candidate "
+            "code you provide."
+        )
+        st.caption(
+            "Supported languages: Python, JavaScript/TypeScript. "
+            "Max file size: 50 KB. Docker must be running for Tier 1/2 checks."
+        )
+
         tasks = dataset("code_35.json")
-        if tasks:
-            task = st.selectbox("Benchmark task", tasks, format_func=lambda x: f"{x.get('task_id')} | {x.get('category')} | {x.get('template_id')}")
-            st.caption(f"Category: {task.get('category', '')} | Language: {task.get('language', 'python')} | Expected check: {task.get('expected_cwe_or_check', '')}")
-            st.code(task.get("prompt", ""), language=None)
-            candidate = st.text_area("Candidate code", height=190, placeholder="Paste the candidate implementation to verify...")
-            c1, c2 = st.columns(2)
-            trials = c1.selectbox("Trials (1 is fastest and lowest resource use)", [1, 3, 5], index=0)
-            seed = c2.number_input("Base seed", min_value=0, value=0, step=1)
-            save = st.checkbox("Save result to local bundles history")
-            if st.button("Run Code Witness", type="primary"):
-                task_input = {**task, "candidate_code": candidate}
-                with st.spinner("Running deterministic checks..."):
-                    outcomes = [code_witness.run_trial(task_input, trial_index=i, seed=int(seed) + i) for i in range(int(trials))]
-                st.write(f"Verdict: **{outcomes[0].verdict.value}**")
-                if outcomes[0].witness:
-                    st.json(outcomes[0].witness.model_dump(mode="json"))
-                if save:
-                    path = _save_local_bundle(task_input, outcomes, "code_witness")
-                    st.success(f"Saved proof bundle: {path.name}")
-        else:
+        if not tasks:
             st.error("Code dataset is missing.")
+        else:
+            task = st.selectbox(
+                "Benchmark task (optional — provides prompt and property tests)",
+                tasks,
+                format_func=lambda x: (
+                    f"{x.get('task_id')} | {x.get('category')} | {x.get('template_id')}"
+                ),
+                index=None,
+                placeholder="Select a benchmark task or provide custom input below",
+            )
+
+            st.divider()
+
+            # --- Input Section ---
+            st.subheader("Candidate Code")
+            col1, col2 = st.columns([2, 1])
+
+            with col1:
+                candidate = st.text_area(
+                    "Candidate code",
+                    height=200,
+                    placeholder="Paste the candidate implementation to verify...",
+                    help=(
+    "Paste your implementation here. "
+    "Supported languages: Python, JavaScript, TypeScript."
+),
+                )
+
+                uploaded_file = st.file_uploader(
+                    "Or upload a file",
+                    type=["py", "js", "ts", "jsx", "tsx"],
+                    help="Upload a source file (max 50 KB). Overrides the text area if provided.",
+                )
+
+            with col2:
+                st.markdown("**Reference Implementation (Optional)**")
+                st.caption(
+    "Provide a reference "
+    "implementation for Tier-3 differential verification."
+)
+                reference = st.text_area(
+                    "Reference code",
+                    height=200,
+                    placeholder=(
+    "Paste a reference implementation "
+    "for differential verification..."
+),
+                    help=(
+    "Optional. If provided, candidate output "
+    "will be compared against this reference."
+),
+                )
+
+                ref_file = st.file_uploader(
+                    "Or upload reference file",
+                    type=["py", "js", "ts", "jsx", "tsx"],
+                    help="Upload a reference implementation file.",
+                )
+
+            st.divider()
+
+            # --- Verification Objective ---
+            st.subheader("Verification Objective")
+            objective = st.text_area(
+                "What should the code do? What properties should hold?",
+                height=80,
+                placeholder=(
+    "e.g., 'The function should correctly sort a list of "
+    "integers in ascending order without modifying the "
+    "original list.'"
+),
+                help=(
+    "Describe the expected behavior. "
+    "This is used for context in the verification report."
+),
+            )
+
+            st.divider()
+
+            # --- Configuration ---
+            st.subheader("Configuration")
+            c1, c2, c3 = st.columns(3)
+            trials = c1.selectbox(
+                "Trials", [1, 3, 5], index=0, help="Number of deterministic trials (1 = fastest)"
+            )
+            seed = c2.number_input("Base seed", min_value=0, value=0, step=1)
+            c3.number_input(
+                "Timeout (seconds)", min_value=10, max_value=600, value=120, step=10,
+                help="Total timeout for the verification run"
+            )
+
+            c4, c5 = st.columns(2)
+            language = c4.selectbox(
+                "Language",
+                ["python", "javascript", "typescript"],
+                index=0,
+                help="Programming language of the candidate code",
+            )
+            entry_point = c5.text_input(
+                "Entry point",
+                value="main",
+                help="Function name to test (e.g., 'main', 'solve', 'handler')",
+            )
+
+            save = st.checkbox("Save result to local bundles history")
+
+            # --- Run Verification ---
+            if st.button("Run Code Witness", type="primary", use_container_width=True):
+                # --- Input Validation ---
+                candidate_code = candidate
+                if uploaded_file:
+                    candidate_code = uploaded_file.read().decode("utf-8")
+                    if len(candidate_code) > 50000:
+                        st.error("Uploaded file exceeds 50 KB limit.")
+                        st.stop()
+
+                reference_code = reference
+                if ref_file:
+                    reference_code = ref_file.read().decode("utf-8")
+                    if len(reference_code) > 50000:
+                        st.error("Reference file exceeds 50 KB limit.")
+                        st.stop()
+
+                if not candidate_code or not candidate_code.strip():
+                    st.error("Candidate code is required.")
+                    st.stop()
+
+                if not objective or not objective.strip():
+                    st.error("Verification objective is required.")
+                    st.stop()
+
+                # Build task input
+                task_input = {
+                    **task,
+                    "candidate_code": candidate_code,
+                    "reference_code": reference_code,
+                    "objective": objective,
+                    "language": language,
+                    "entry_point": entry_point,
+                }
+
+                # Remove None values
+                task_input = {k: v for k, v in task_input.items() if v is not None}
+
+                # Run verification with progress
+                progress_bar = st.progress(0, text="Starting verification...")
+                status_text = st.empty()
+
+                try:
+                    outcomes = []
+                    for i in range(int(trials)):
+                        progress = (i + 1) / int(trials)
+                        progress_bar.progress(
+    progress, text=f"Running trial {i+1}/{int(trials)}..."
+)
+                        status_text.text(f"Running trial {i+1}/{int(trials)}...")
+
+                        outcome = code_witness.run_trial(
+                            task_input,
+                            trial_index=i,
+                            seed=int(seed) + i,
+                        )
+                        outcomes.append(outcome)
+
+                    progress_bar.progress(1.0, text="Verification complete!")
+                    status_text.text("Verification complete!")
+
+                    # --- Results ---
+                    st.divider()
+                    st.subheader("Results")
+
+                    verdict = outcomes[0].verdict
+                    verdict_colors = {
+                        "VERIFIED": "success",
+                        "FALSIFIED": "error",
+                        "HUMAN_REVIEW_REQUIRED": "warning",
+                        "CALIBRATED_ABSTENTION": "info",
+                    }
+                    verdict_color = verdict_colors.get(verdict.value, "info")
+
+                    if verdict_color == "success":
+                        st.success(f"### Verdict: {verdict.value}")
+                    elif verdict_color == "error":
+                        st.error(f"### Verdict: {verdict.value}")
+                    elif verdict_color == "warning":
+                        st.warning(f"### Verdict: {verdict.value}")
+                    else:
+                        st.info(f"### Verdict: {verdict.value}")
+
+                    # Verdict explanation
+                    verdict_explanations = {
+                        "VERIFIED": (
+                            "All applicable checks passed. "
+                            "The candidate code passed all deterministic checks."
+                        ),
+                        "FALSIFIED": (
+                            "A proven witness was found. "
+                            "The candidate code failed a deterministic check."
+                        ),
+                        "HUMAN_REVIEW_REQUIRED": (
+                            "Verification could not be completed automatically. "
+                            "Some checks were unavailable or inconclusive."
+                        ),
+                        "CALIBRATED_ABSTENTION": (
+                            "Verification abstained with calibrated confidence."
+                        ),
+                    }
+                    st.caption(verdict_explanations.get(verdict.value, ""))
+
+                    st.divider()
+
+                    # --- Evidence Display ---
+                    if outcomes[0].witness:
+                        st.subheader("Evidence")
+                        witness = outcomes[0].witness
+                        st.write(f"**Witness Type:** {witness.witness_type}")
+                        st.write(f"**Deterministic Tier:** {witness.deterministic_tier}")
+
+                        payload = witness.payload
+                        if isinstance(payload, dict):
+                            # Show counterexample if present
+                            if "counterexample" in payload:
+                                st.subheader("Counterexample")
+                                st.code(payload["counterexample"])
+
+                            # Show failure summary
+                            if "failure_summary" in payload:
+                                st.subheader("Failure Summary")
+                                st.code(payload["failure_summary"])
+
+                            # Show CodeQL finding details
+                            if "ruleId" in payload:
+                                st.subheader("CodeQL Finding")
+                                col_a, col_b = st.columns(2)
+                                col_a.metric("Rule ID", payload.get("ruleId", "N/A"))
+                                col_b.metric("Category", payload.get("category", "N/A"))
+                                if "severity" in payload:
+                                    col_b.metric("Severity", payload["severity"])
+                                if "file" in payload:
+                                    col_a.metric("File", payload["file"])
+                                if "line" in payload:
+                                    col_a.metric("Line", payload["line"])
+
+                            # Show differential verification details
+                            if "difference_type" in payload:
+                                st.subheader("Differential Verification Difference")
+                                col_a, col_b = st.columns(2)
+                                col_a.write(f"**Type:** {payload.get('difference_type', 'N/A')}")
+                                col_b.write(f"**Test Index:** {payload.get('test_index', 'N/A')}")
+                                if "candidate_stdout" in payload:
+                                    st.subheader("Candidate Output")
+                                    st.code(payload["candidate_stdout"])
+                                if "reference_stdout" in payload:
+                                    st.subheader("Reference Output")
+                                    st.code(payload["reference_stdout"])
+
+                            # Show environment metadata
+                            if "environment" in payload:
+                                with st.expander("Environment Metadata"):
+                                    env = payload["environment"]
+                                    st.json(env)
+
+                            # Show manifest issues
+                            if "manifest_issues" in payload:
+                                issues = payload["manifest_issues"]
+                                if issues:
+                                    st.subheader("Manifest Issues")
+                                    for issue in issues:
+                                        st.warning(
+    f"{issue.get('severity', 'info').upper()}: "
+    f"{issue.get('code', '')} - {issue.get('message', '')}"
+)
+
+                    st.divider()
+
+                    # --- Execution Limitations ---
+                    st.subheader("Execution Limitations")
+                    st.caption(
+                        "• Tier 0: Registry lookups only (no code execution)\n"
+                        "• Tier 1: Property-based testing in hardened Docker sandbox "
+                        "(no network, read-only FS)\n"
+                        "• Tier 2: CodeQL static analysis in hardened Docker sandbox\n"
+                        "• Tier 3: Differential verification against reference "
+                        "implementation\n"
+                        "• All code execution occurs in hardened Docker containers "
+                        "with resource limits\n"
+                        "• No untrusted code is executed on the host system"
+                    )
+
+                    # --- Download Bundle ---
+                    st.divider()
+                    if st.button("Download Evidence Bundle", type="secondary"):
+                        # Save bundle and provide download
+                        task_input = {
+                            **task,
+                            "candidate_code": candidate_code,
+                            "reference_code": reference_code,
+                            "objective": objective,
+                            "language": language,
+                            "entry_point": entry_point,
+                        }
+                        task_input = {k: v for k, v in task_input.items() if v is not None}
+
+                        with st.spinner("Preparing evidence bundle..."):
+                            outcomes = [
+                                code_witness.run_trial(
+                                    task_input, trial_index=i, seed=int(seed) + i
+                                )
+                                for i in range(int(trials))
+                            ]
+                            path = _save_local_bundle(task_input, outcomes, "code_witness")
+                            bundle_json = Path(path).read_text(encoding="utf-8")
+                            st.download_button(
+                                label="Download Evidence Bundle (JSON)",
+                                data=bundle_json,
+                                file_name=f"evidence-{task.get('task_id', 'custom')}.json",
+                                mime="application/json",
+                            )
+                            st.success(f"Bundle saved to {path.name}")
+
+                    st.divider()
+
+                    # --- Raw Evidence ---
+                    with st.expander("Raw Evidence (JSON)"):
+                        st.json(outcomes[0].model_dump(mode="json"))
+
+                except Exception as e:
+                    st.error(f"Verification failed: {e}")
+                    st.exception(e)
 
 
 def _render_bundle_summary(st: Any, data: Mapping[str, Any]) -> None:
@@ -513,7 +890,14 @@ def _render_bundle_summary(st: Any, data: Mapping[str, Any]) -> None:
     for row in data["rows"]:
         counts[row["majority_verdict"]] = counts.get(row["majority_verdict"], 0) + 1
     if counts:
-        st.dataframe([{"verdict": key, "count": value} for key, value in counts.items()], hide_index=True, use_container_width=True)
+        st.dataframe(
+            [
+                {"verdict": key, "count": value}
+                for key, value in counts.items()
+            ],
+            hide_index=True,
+            use_container_width=True,
+        )
 
 
 def _render_scenario_runner(st: Any, scenarios: Sequence[Mapping[str, Any]]) -> None:
@@ -521,8 +905,18 @@ def _render_scenario_runner(st: Any, scenarios: Sequence[Mapping[str, Any]]) -> 
     if not scenarios:
         st.error("Agent scenario dataset is missing.")
         return
-    task = st.selectbox("Benchmark task", scenarios, format_func=lambda x: f"{x.get('task_id')} | {x.get('category')} | {x.get('template_id')}")
-    st.caption(f"Category: {task.get('category', '')} | Actions: {len(task.get('actions', []))} | Faults: {1 if task.get('fault') else len(task.get('faults', []))}")
+    task = st.selectbox(
+        "Benchmark task",
+        scenarios,
+        format_func=lambda x: (
+            f"{x.get('task_id')} | {x.get('category')} | {x.get('template_id')}"
+        ),
+    )
+    st.caption(
+        f"Category: {task.get('category', '')} | "
+        f"Actions: {len(task.get('actions', []))} | "
+        f"Faults: {1 if task.get('fault') else len(task.get('faults', []))}"
+    )
     st.code(task.get("prompt", ""), language=None)
     trials = st.selectbox("Trials", [1, 3, 5], index=1)
     seed = st.number_input("Base seed", min_value=0, value=0, step=1)
@@ -542,6 +936,7 @@ def _save_local_bundle(task: Mapping[str, Any], outcomes: Sequence[Any], module:
     import hashlib
     from datetime import UTC, datetime
     from uuid import uuid4
+
     from kernel.schema import ReproducibilityBundle
 
     prompt = str(task.get("prompt", ""))

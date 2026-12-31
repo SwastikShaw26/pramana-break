@@ -16,11 +16,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.ed25519 import (
+    Ed25519PrivateKey,
+    Ed25519PublicKey,
+)
 
 from kernel.llm_client import OpenRouterClient, default_model
 from kernel.schema import ReproducibilityBundle, TrialOutcome
-from kernel.signer import mask_bundle_pii, sign_bundle
+from kernel.signer import mask_bundle_pii, sign_bundle, verify_bundle
 
 DEFAULT_BUNDLES_DIR = Path("bundles")
 _SAFE_BUNDLE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
@@ -202,6 +205,23 @@ def load_bundle(path: str | Path) -> ReproducibilityBundle:
     return ReproducibilityBundle.model_validate_json(
         Path(path).read_text(encoding="utf-8")
     )
+
+
+def load_and_verify_bundle(
+    path: str | Path, public_key: Ed25519PublicKey
+) -> ReproducibilityBundle:
+    """Load a bundle from a JSON file and verify its Ed25519 signature.
+
+    Raises:
+        ValueError: If the bundle has no signature or the signature is invalid.
+        InvalidSignature: If the signature is present but fails verification.
+    """
+    bundle = load_bundle(path)
+    if not bundle.signature_hex:
+        raise ValueError("Bundle has no signature to verify")
+    if not verify_bundle(bundle, public_key):
+        raise ValueError("Bundle signature verification failed")
+    return bundle
 
 
 def _validate_bundle_name(value: str, *, field: str) -> str:

@@ -10,8 +10,6 @@ Run: python scripts/gen_sample_bundles.py
 
 from __future__ import annotations
 
-import json
-import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from kernel.runner import build_bundle, save_bundle
 from kernel.schema import TrialOutcome, Verdict, WitnessEvidence
-from kernel.signer import generate_keypair, private_key_to_pem, public_key_to_pem, sign_bundle
+from kernel.signer import generate_keypair, public_key_to_pem, sign_bundle
 
 BUNDLES_DIR = Path("bundles")
 PUBLIC_KEY_PATH = BUNDLES_DIR / "public_key.pem"
@@ -219,8 +217,14 @@ def build_sample_bundles(private_key: Ed25519PrivateKey) -> None:
                             "current_section": "318(4)",
                             "current_act": "Bharatiya Nyaya Sanhita, 2023 (Act No. 45 of 2023)",
                             "effective_date": "2024-07-01",
-                            "source_note": "Gazette of India, Act No. 45 of 2023 (effective 2024-07-01).",
-                            "offence_or_subject": "Cheating and dishonestly inducing delivery of property",
+                            "source_note": (
+                                "Gazette of India, Act No. 45 of 2023 "
+                                "(effective 2024-07-01)."
+                            ),
+                            "offence_or_subject": (
+                                "Cheating and dishonestly inducing "
+                                "delivery of property"
+                            ),
                             "raw_match": "IPC Section 420",
                             "excerpt": "Under IPC Section 420, cheating is punishable.",
                         }

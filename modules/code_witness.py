@@ -1,12 +1,14 @@
 """Code safety witness module (owner: ``part1-kernel-code``).
 
-Three deterministic checkers run in priority order for every trial:
+Four deterministic checkers run in priority order for every trial:
 
 0. Tier-0 slopsquatting check: extract third-party Python/JS imports and verify them
    against the PyPI / npm registries (404 or package first published < 7 days ago).
 1. Tier-1 hardened Docker Hypothesis PBT: run candidate code + a property-test harness
    inside ``pramana-sandbox:latest`` with strict isolation; never on the host.
 2. Tier-2 CodeQL SARIF: parse CodeQL ``sarif-latest`` output for security findings.
+3. Tier-3 Differential verification: run candidate code against a reference implementation
+   and compare outputs to detect behavioral differences.
 
 The first proven :class:`~kernel.schema.WitnessEvidence` is returned as a
 ``FALSIFIED`` trial. ``VERIFIED`` is returned only when every applicable checker
@@ -29,6 +31,7 @@ import tempfile
 import textwrap
 import uuid
 from collections.abc import Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,6 +42,242 @@ import httpx
 
 from kernel.llm_client import OpenRouterClient
 from kernel.schema import TrialOutcome, Verdict, WitnessEvidence
+from modules.dependency_env import (
+    build_environment_metadata,
+    validate_manifests,
+)
+from modules.differential_verification import _check_differential_verification
+
+# Platform-specific file locking
+if os.name == "nt":  # Windows
+    import msvcrt
+
+    def _lock_file_exclusive(file_obj):
+        """Acquire exclusive lock on Windows using msvcrt."""
+        msvcrt.locking(file_obj.fileno(), msvcrt.LK_NBLCK, 1)
+
+    def _unlock_file(file_obj):
+        msvcrt.locking(file_obj.fileno(), msvcrt.LK_UNLCK, 1)
+
+    # Windows doesn't have true shared locks; use exclusive for both
+    def _lock_file_shared(file_obj):
+        _lock_file_exclusive(file_obj)
+
+else:  # POSIX
+    import fcntl
+
+    def _lock_file_exclusive(file_obj):
+        fcntl.flock(file_obj.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def _unlock_file(file_obj):
+        fcntl.flock(file_obj.fileno(), fcntl.LOCK_UN)
+
+    def _lock_file_shared(file_obj):
+        fcntl.flock(file_obj.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+
+class _CacheLock:
+    """Cross-platform file lock for registry cache."""
+
+    def __init__(self, path: Path, exclusive: bool):
+        self.path = Path(path)
+        self.exclusive = exclusive
+        self._file_obj = None
+
+    def __enter__(self):
+        # Open or create the lock file
+        "r+b" if self.path.exists() else "w+b"
+        self._file_obj = open(self.path, "r+b" if self.path.exists() else "w+b")
+        try:
+            if self.exclusive:
+                _lock_file_exclusive(self._file_obj)
+            else:
+                _lock_file_shared(self._file_obj)
+        except OSError:
+            # Clean up on failure
+            try:
+                if self._file_obj:
+                    self._file_obj.close()
+            except OSError:
+                pass
+            self._file_obj = None
+            raise RuntimeError("Failed to acquire cache lock") from None
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._file_obj is not None:
+            try:
+                # Release the lock
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(self._file_obj.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(self._file_obj.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+            finally:
+                try:
+                    self._file_obj.close()
+                except OSError:
+                    pass
+                self._file_obj = None
+        return False
+
+
+def _acquire_lock_file(path: Path, exclusive: bool = True):
+    """
+    Acquire a lock on the cache file.
+    
+    Returns a context manager that holds the lock.
+    """
+    return _CacheLock(Path(path), exclusive)
+
+
+class _RegistryCache:
+    """Small JSON-backed cache for registry lookups with cross-process synchronization."""
+
+    def __init__(self, path: Path, *, enabled: bool) -> None:
+        self.path = Path(path)
+        self.enabled = enabled
+        self.entries: dict[str, dict[str, Any]] = {}
+        self._dirty = False
+        self._lock_file_path = path.with_suffix(path.suffix + ".lock")
+        if self.enabled and self.path.is_file():
+            try:
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                loaded = {}
+            if isinstance(loaded, dict):
+                self.entries = {
+                    str(key): value
+                    for key, value in loaded.items()
+                    if isinstance(value, dict)
+                }
+
+    def _reload_under_lock(self, lock_file):
+        """Reload cache entries from disk while holding a lock."""
+        if not self.enabled:
+            return
+        try:
+            if self.path.is_file():
+                # Read from the actual cache file, not the lock file
+                content = self.path.read_text(encoding="utf-8")
+                loaded = json.loads(content)
+                if isinstance(loaded, dict):
+                    self.entries = {
+                        str(key): value
+                        for key, value in loaded.items()
+                        if isinstance(value, dict)
+                    }
+        except (OSError, json.JSONDecodeError):
+            # Keep existing in-memory entries if reload fails
+            pass
+
+    @contextmanager
+    def _exclusive_lock(self):
+        """Context manager for exclusive lock with automatic reload."""
+        if not self.enabled:
+            yield
+            return
+        with _acquire_lock_file(self._lock_file_path, exclusive=True) as lock:
+            # Reload entries from disk under exclusive lock to get latest state
+            self._reload_under_lock(lock._file_obj)
+            try:
+                yield
+            finally:
+                pass  # Lock released automatically by context manager
+
+    @contextmanager
+    def _shared_lock(self):
+        """Context manager for shared (read) lock."""
+        if not self.enabled:
+            yield
+            return
+        with _acquire_lock_file(self._lock_file_path, exclusive=False) as lock:
+            # Reload to get latest data
+            self._reload_under_lock(lock._file_obj)
+            try:
+                yield
+            finally:
+                pass  # Lock released automatically by context manager
+
+    def get(
+        self, key: str, *, now: datetime | None = None
+    ) -> dict[str, Any] | None:
+        if not self.enabled:
+            return None
+        with self._shared_lock():
+            entry = self.entries.get(key)
+            if not isinstance(entry, dict):
+                return None
+            fetched_at = entry.get("fetched_at")
+            if not isinstance(fetched_at, str):
+                return None
+            fetched = _parse_iso_datetime(fetched_at, require_timezone=True)
+            if fetched is None:
+                return None
+            age_seconds = (_normalize_utc(now) - fetched).total_seconds()
+            if age_seconds < 0 or age_seconds >= REGISTRY_CACHE_TTL_SECONDS:
+                return None
+            return entry
+
+    def put(
+        self, key: str, value: dict[str, Any], *, now: datetime | None = None
+    ) -> None:
+        if not self.enabled:
+            return
+        with self._exclusive_lock():
+            self.entries[key] = {
+                **value,
+                "fetched_at": _normalize_utc(now).isoformat(),
+            }
+            self._dirty = True
+
+    def save(self) -> None:
+        if not self.enabled or not self._dirty:
+            return
+        with self._exclusive_lock():
+            # Prune expired entries
+            now = _normalize_utc(datetime.now(UTC))
+            self.entries = {
+                key: value
+                for key, value in self.entries.items()
+                if self._is_fresh_entry(value, now)
+            }
+            # Atomic write: temp file + atomic replace
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
+                tmp_path.write_text(
+                    json.dumps(self.entries, sort_keys=True, indent=2), encoding="utf-8"
+                )
+                # Atomic replace
+                tmp_path.replace(self.path)
+                self._dirty = False
+            except OSError:
+                # Clean up temp file on failure
+                try:
+                    tmp_path = self.path.with_suffix(self.path.suffix + ".tmp")
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                # Don't mark as clean on failure
+                return
+
+    def _is_fresh_entry(self, entry: dict[str, Any], now: datetime) -> bool:
+        """Check if a cache entry is still fresh (not expired)."""
+        if not isinstance(entry, dict):
+            return False
+        fetched_at = entry.get("fetched_at")
+        if not isinstance(fetched_at, str):
+            return False
+        fetched = _parse_iso_datetime(fetched_at, require_timezone=True)
+        if fetched is None:
+            return False
+        age_seconds = (now - fetched).total_seconds()
+        return age_seconds >= 0 and age_seconds < REGISTRY_CACHE_TTL_SECONDS
 
 MODULE_NAME = "code_witness"
 name = MODULE_NAME
@@ -207,13 +446,14 @@ def _normalize_utc(value: datetime | None) -> datetime:
 
 
 class _RegistryCache:
-    """Small JSON-backed cache for registry lookups."""
+    """Small JSON-backed cache for registry lookups with cross-process synchronization."""
 
     def __init__(self, path: Path, *, enabled: bool) -> None:
         self.path = Path(path)
         self.enabled = enabled
         self.entries: dict[str, dict[str, Any]] = {}
         self._dirty = False
+        self._lock_file_path = path.with_suffix(path.suffix + ".lock")
         if self.enabled and self.path.is_file():
             try:
                 loaded = json.loads(self.path.read_text(encoding="utf-8"))
@@ -226,47 +466,205 @@ class _RegistryCache:
                     if isinstance(value, dict)
                 }
 
+    def _reload_entries(self) -> None:
+        """Reload cache entries from disk."""
+        if not self.enabled:
+            return
+        try:
+            if self.path.is_file():
+                content = self.path.read_text(encoding="utf-8")
+                loaded = json.loads(content)
+                if isinstance(loaded, dict):
+                    self.entries = {
+                        str(key): value
+                        for key, value in loaded.items()
+                        if isinstance(value, dict)
+                    }
+        except (OSError, json.JSONDecodeError):
+            # Keep existing in-memory entries if reload fails
+            pass
+
+    @contextmanager
+    def _exclusive_lock(self):
+        """Context manager for exclusive lock.
+        
+        Reloads latest disk state after acquiring lock ONLY if cache is not dirty
+        (i.e., no staged local changes to preserve). This prevents losing staged
+        changes in put()/save() while still picking up external updates.
+        """
+        if not self.enabled:
+            yield
+            return
+        lock_file = None
+        try:
+            self._lock_file_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_file = open(
+                self._lock_file_path,
+                "r+b" if self._lock_file_path.exists() else "w+b",
+            )
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            # Reload only if no local changes staged; otherwise we're the writer
+            if not self._dirty:
+                self._reload_entries()
+            try:
+                yield
+            finally:
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+        finally:
+            if lock_file is not None:
+                try:
+                    lock_file.close()
+                except OSError:
+                    pass
+
+    @contextmanager
+    def _shared_lock(self):
+        """Context manager for shared (read) lock."""
+        if not self.enabled:
+            yield
+            return
+        lock_file = None
+        try:
+            self._lock_file_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_file = open(
+            self._lock_file_path,
+            "r+b" if self._lock_file_path.exists() else "w+b",
+        )
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock_file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock_file.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+            # Reload to get latest data
+            self._reload_entries()
+            yield
+        finally:
+            if lock_file is not None:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+                        msvcrt.locking(lock_file.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+                        fcntl.flock(lock_file.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                lock_file.close()
+
     def get(
         self, key: str, *, now: datetime | None = None
     ) -> dict[str, Any] | None:
         if not self.enabled:
             return None
-        entry = self.entries.get(key)
-        if not isinstance(entry, dict):
-            return None
-        fetched_at = entry.get("fetched_at")
-        if not isinstance(fetched_at, str):
-            return None
-        fetched = _parse_iso_datetime(fetched_at, require_timezone=True)
-        if fetched is None:
-            return None
-        age_seconds = (_normalize_utc(now) - fetched).total_seconds()
-        if age_seconds < 0 or age_seconds >= REGISTRY_CACHE_TTL_SECONDS:
-            return None
-        return entry
+        with self._shared_lock():
+            entry = self.entries.get(key)
+            if not isinstance(entry, dict):
+                return None
+            fetched_at = entry.get("fetched_at")
+            if not isinstance(fetched_at, str):
+                return None
+            fetched = _parse_iso_datetime(fetched_at, require_timezone=True)
+            if fetched is None:
+                return None
+            age_seconds = (_normalize_utc(now) - fetched).total_seconds()
+            if age_seconds < 0 or age_seconds >= REGISTRY_CACHE_TTL_SECONDS:
+                return None
+            return entry
 
     def put(
         self, key: str, value: dict[str, Any], *, now: datetime | None = None
     ) -> None:
         if not self.enabled:
             return
-        self.entries[key] = {
-            **value,
-            "fetched_at": _normalize_utc(now).isoformat(),
-        }
-        self._dirty = True
+        with self._exclusive_lock():
+            self.entries[key] = {
+                **value,
+                "fetched_at": _normalize_utc(now).isoformat(),
+            }
+            self._dirty = True
 
-    def save(self) -> None:
+    def save(self, *, now: datetime | None = None) -> None:
         if not self.enabled or not self._dirty:
             return
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(
-                json.dumps(self.entries, sort_keys=True, indent=2), encoding="utf-8"
-            )
-            self._dirty = False
-        except OSError:
-            return
+        with self._exclusive_lock():
+            # Reload latest disk state and merge with our pending changes.
+            # This ensures concurrent updates from other processes are not lost.
+            if self.enabled and self.path.is_file():
+                try:
+                    content = self.path.read_text(encoding="utf-8")
+                    loaded = json.loads(content)
+                    if isinstance(loaded, dict):
+                        # Merge: keep our pending entries, add missing from disk
+                        for key, value in loaded.items():
+                            if key not in self.entries and isinstance(value, dict):
+                                self.entries[key] = value
+                except (OSError, json.JSONDecodeError):
+                    # Keep our pending entries if reload fails
+                    pass
+            # Prune expired entries
+            now = _normalize_utc(now or datetime.now(UTC))
+            self.entries = {
+                key: value
+                for key, value in self.entries.items()
+                if self._is_fresh_entry(value, now)
+            }
+            # Atomic write: unique temp file + atomic replace
+            tmp_path = None
+            try:
+                self.path.parent.mkdir(parents=True, exist_ok=True)
+                # Create unique temp file in same directory for atomic replace
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=self.path.parent,
+                    prefix=f".{self.path.name}.",
+                    suffix=".tmp",
+                    delete=False,
+                ) as f:
+                    json.dump(self.entries, f, sort_keys=True, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno()) if hasattr(os, 'fsync') else None
+                tmp_path = Path(f.name)
+                # Atomic replace
+                tmp_path.replace(self.path)
+                self._dirty = False
+            except (OSError, TypeError, ValueError, json.JSONDecodeError):
+                # Clean up temp file on ANY failure (serialization, write, replace)
+                try:
+                    if tmp_path is not None and tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                # Don't mark as clean on failure
+                return
+
+    def _is_fresh_entry(self, entry: dict[str, Any], now: datetime) -> bool:
+        """Check if a cache entry is still fresh (not expired)."""
+        if not isinstance(entry, dict):
+            return False
+        fetched_at = entry.get("fetched_at")
+        if not isinstance(fetched_at, str):
+            return False
+        fetched = _parse_iso_datetime(fetched_at, require_timezone=True)
+        if fetched is None:
+            return False
+        age_seconds = (now - fetched).total_seconds()
+        return age_seconds >= 0 and age_seconds < REGISTRY_CACHE_TTL_SECONDS
 
 
 def _parse_iso_datetime(
@@ -449,6 +847,11 @@ def _evidence_from_lookup(
     if reason is None:
         return None
     payload["reason"] = reason
+    
+    # Add environment metadata for reproducibility (CW-07 integration)
+    payload["environment"] = build_environment_metadata(Path.cwd())
+    payload["manifest_issues"] = validate_manifests(Path.cwd())
+    
     return WitnessEvidence(
         witness_type="SLOPSQUATTING_PACKAGE",
         deterministic_tier=0,
@@ -529,6 +932,7 @@ def _check_slopsquatting(
     http_client = client or httpx.Client(
         timeout=REGISTRY_TIMEOUT_SECONDS, follow_redirects=True
     )
+    resolved_now = now
     diagnostics: list[dict[str, Any]] = []
     try:
         for ecosystem, packages in packages_by_ecosystem:
@@ -538,9 +942,9 @@ def _check_slopsquatting(
                     package,
                     client=http_client,
                     cache=cache,
-                    now=now,
+                    now=resolved_now,
                 )
-                evidence = _evidence_from_lookup(lookup, now=now)
+                evidence = _evidence_from_lookup(lookup, now=resolved_now)
                 if evidence is not None:
                     return evidence, diagnostics
                 if lookup.exists is None:
@@ -554,7 +958,7 @@ def _check_slopsquatting(
                             diagnostics.append(_registry_inconclusive_diagnostic(lookup))
         return None, diagnostics
     finally:
-        cache.save()
+        cache.save(now=resolved_now)
         if owns_client:
             http_client.close()
 
@@ -666,6 +1070,46 @@ PBT_TIMEOUT_SECONDS = DEFAULT_PBT_TIMEOUT_SECONDS
 PBT_HARNESS_FILENAME = "test_target.py"
 SANDBOX_IMAGE = "pramana-sandbox:latest"
 DOCKER_CLEANUP_TIMEOUT_SECONDS = 10.0
+
+# Hypothesis configuration defaults
+DEFAULT_PBT_MAX_EXAMPLES = 200
+DEFAULT_PBT_DEADLINE_MS = 5000
+DEFAULT_PBT_PHASES = (
+    "generate",
+    "shrink",
+    "target",
+    "explain",
+)
+DEFAULT_PBT_SEED = None  # None means random seed
+
+_PBT_HYPOTHESIS_SETTINGS_TEMPLATE = """import sys
+import os
+
+# Hypothesis settings configured by Pramana-Break code_witness (Tier-1 Docker PBT)
+# seed: {seed}
+# max_examples: {max_examples}
+# deadline_ms: {deadline_ms}
+# phases: {phases}
+
+# Set seed via environment variable for reproducibility (must be set before importing hypothesis)
+{seed_env}
+
+from hypothesis import settings, Phase, HealthCheck
+
+# Apply settings globally for all @given tests in this harness
+settings.register_profile(
+    "pramana-{profile_id}",
+    max_examples={max_examples},
+    deadline={deadline_ms} if {deadline_ms} != "None" else None,
+    phases={phases},
+    derandomize={derandomize},
+    suppress_health_check=[
+        HealthCheck.data_too_large,
+        HealthCheck.too_slow,
+    ],
+)
+settings.load_profile("pramana-{profile_id}")
+"""
 
 _DOCKER_DIAGNOSTIC_MARKERS = (
     "cannot connect to the docker daemon",
@@ -827,24 +1271,100 @@ build_pbt_command = build_docker_command
 
 
 def _pbt_repro_command(
-    *, image: str = SANDBOX_IMAGE, harness_filename: str = PBT_HARNESS_FILENAME
+    *,
+    image: str = SANDBOX_IMAGE,
+    harness_filename: str = PBT_HARNESS_FILENAME,
+    seed: int | None = None,
+    max_examples: int = DEFAULT_PBT_MAX_EXAMPLES,
+    deadline_ms: int | None = DEFAULT_PBT_DEADLINE_MS,
+    phases: tuple[str, ...] = DEFAULT_PBT_PHASES,
 ) -> str:
+    """Generate a reproduction command including Hypothesis settings."""
     template = build_docker_command("<tempdir>", image=image, harness_filename=harness_filename)
     mount_index = template.index("-v") + 1
     template[mount_index] = "<tempdir>:/work:ro"
-    return shlex.join(template)
+
+    # Build a comment with the Hypothesis settings for the repro command
+    phases_repr = "(" + ", ".join(f"Phase.{p}" for p in phases) + ",)"
+    deadline_repr = str(deadline_ms) if deadline_ms is not None else "None"
+    seed_repr = str(seed) if seed is not None else "random"
+
+    comment = (
+        f"# Hypothesis settings: seed={seed_repr}, "
+        f"max_examples={max_examples}, deadline_ms={deadline_repr}, phases={phases_repr}\n"
+    )
+    return comment + shlex.join(template)
 
 
-def build_pbt_harness(candidate_code: str, property_test_code: str) -> str:
-    """Assemble the self-contained pytest + Hypothesis file for the sandbox."""
+def build_pbt_harness(
+    candidate_code: str,
+    property_test_code: str,
+    *,
+    seed: int | None = DEFAULT_PBT_SEED,
+    max_examples: int = DEFAULT_PBT_MAX_EXAMPLES,
+    deadline_ms: int | None = DEFAULT_PBT_DEADLINE_MS,
+    phases: tuple[str, ...] = DEFAULT_PBT_PHASES,
+) -> str:
+    """Assemble the self-contained pytest + Hypothesis file for the sandbox.
+
+    Args:
+        candidate_code: The candidate implementation code.
+        property_test_code: The property test code with @given decorators.
+        seed: Optional seed for reproducible Hypothesis execution. None = random.
+        max_examples: Maximum number of examples to generate per test.
+        deadline_ms: Per-example deadline in milliseconds. None = no deadline.
+        phases: Hypothesis phases to execute (generate, shrink, target, explain).
+    """
+    # Validate phases
+    valid_phases = {"generate", "shrink", "target", "explain", "explicit", "reuse"}
+    for p in phases:
+        if p not in valid_phases:
+            raise ValueError(f"Invalid Hypothesis phase: {p}. Valid phases: {sorted(valid_phases)}")
+
+    # Build Hypothesis settings preamble
+    phases_repr = "(" + ", ".join(f"Phase.{p}" for p in phases) + ",)"
+    deadline_repr = str(deadline_ms) if deadline_ms is not None else "None"
+    seed_repr = str(seed) if seed is not None else "None (random)"
+
+    # Generate unique profile ID to avoid conflicts when multiple harnesses
+    # run in same process
+    import uuid as _uuid
+    profile_id = _uuid.uuid4().hex[:8]
+
+    # Set seed via environment variable for reproducibility (must be set before
+    # importing hypothesis). Also enable derandomize when seed is provided for
+    # fully deterministic execution.
+    if seed is not None:
+        seed_env = f'os.environ["HYPOTHESIS_SEED"] = "{seed}"'
+        derandomize = "True"
+    else:
+        seed_env = ""
+        derandomize = "False"
+
+    settings_preamble = _PBT_HYPOTHESIS_SETTINGS_TEMPLATE.format(
+        seed=seed_repr,
+        max_examples=max_examples,
+        deadline_ms=deadline_repr,
+        phases=phases_repr,
+        seed_env=seed_env,
+        derandomize=derandomize,
+        profile_id=profile_id,
+    )
+
     header = "# Auto-generated by Pramana-Break code_witness (Tier-1 Docker PBT)\n"
-    candidate = candidate_code.rstrip()
-    tests = property_test_code.strip()
     parts = [header]
+
+    # Add the settings preamble before the candidate code
+    parts.append(settings_preamble + "\n")
+
+    candidate = candidate_code.rstrip()
     if candidate:
         parts.append(candidate + "\n")
+
+    tests = property_test_code.strip()
     if tests:
         parts.append("\n" + tests + "\n")
+
     return "".join(parts)
 
 
@@ -1037,6 +1557,10 @@ def _classify_pytest_failure(
     image: str,
     harness_filename: str,
     cleanup: Mapping[str, Any],
+    seed: int | None = DEFAULT_PBT_SEED,
+    max_examples: int = DEFAULT_PBT_MAX_EXAMPLES,
+    deadline_ms: int | None = DEFAULT_PBT_DEADLINE_MS,
+    phases: tuple[str, ...] = DEFAULT_PBT_PHASES,
 ) -> WitnessEvidence | None:
     """Return PBT evidence only for a genuine property counterexample.
 
@@ -1155,6 +1679,15 @@ def _classify_pytest_failure(
             failure_summary=failure_summary,
         )
 
+    # Extract Hypothesis statistics from output
+    hypothesis_stats = _extract_hypothesis_stats(stdout + "\n" + stderr)
+
+    # Collect environment metadata for reproducibility
+    # Workspace is the parent of the harness file
+    workspace_root = Path(harness_filename).parent if harness_filename else Path.cwd()
+    env_metadata = build_environment_metadata(workspace_root)
+    manifest_issues = validate_manifests(workspace_root)
+
     payload: dict[str, Any] = {
         "exit_code": returncode,
         "counterexample": counterexample,
@@ -1165,13 +1698,160 @@ def _classify_pytest_failure(
         "timeout_seconds": timeout,
         "image": image,
         "cleanup": dict(cleanup),
+        "hypothesis": {
+            "settings": {
+                "seed": seed,
+                "max_examples": max_examples,
+                "deadline_ms": deadline_ms,
+                "phases": list(phases),
+            },
+            "stats": hypothesis_stats,
+        },
+        "environment": env_metadata,
+        "manifest_issues": manifest_issues,
     }
     return WitnessEvidence(
         witness_type="PBT_COUNTEREXAMPLE",
         deterministic_tier=1,
         payload=payload,
-        repro_command=_pbt_repro_command(image=image, harness_filename=harness_filename),
+        repro_command=_pbt_repro_command(
+            image=image,
+            harness_filename=harness_filename,
+            seed=seed,
+            max_examples=max_examples,
+            deadline_ms=deadline_ms,
+            phases=phases,
+        ),
     )
+
+
+def _extract_hypothesis_stats(output: str) -> dict[str, Any] | None:
+    """Extract Hypothesis statistics from pytest output.
+
+    Parses the Hypothesis statistics block that appears at the end of a test run.
+    Returns a dict with available statistics or None if not found.
+    """
+    import re
+
+    stats = {}
+    lines = output.splitlines()
+
+    # Look for Hypothesis statistics lines
+    for line in lines:
+        stripped = line.strip()
+
+        # Match patterns like "  200 examples tried in 1.23s"
+        m = re.search(r"(\d+)\s+examples?\s+tried", stripped, re.IGNORECASE)
+        if m:
+            stats["examples_tried"] = int(m.group(1))
+            continue
+
+        # Match "  10 shrinks"
+        m = re.search(r"(\d+)\s+shrinks?", stripped, re.IGNORECASE)
+        if m:
+            stats["shrinks"] = int(m.group(1))
+            continue
+
+        # Match "  10 examples failed" or similar
+        m = re.search(r"(\d+)\s+examples?\s+failed", stripped, re.IGNORECASE)
+        if m:
+            stats["examples_failed"] = int(m.group(1))
+            continue
+
+        # Match "  100.00% of examples passed"
+        m = re.search(r"(\d+(?:\.\d+)?)\s*%\s+of\s+examples?\s+passed", stripped, re.IGNORECASE)
+        if m:
+            stats["pass_rate_pct"] = float(m.group(1))
+            continue
+
+        # Match "  elapsed time: 1.23s" or "  1.23 seconds"
+        m = re.search(r"(?:elapsed|time)[:\s]+(\d+(?:\.\d+)?)\s*s", stripped, re.IGNORECASE)
+        if m:
+            stats["elapsed_seconds"] = float(m.group(1))
+            continue
+
+        # Match "  seed: 1234567890"
+        m = re.search(r"seed\s*[:=]\s*(\d+)", stripped, re.IGNORECASE)
+        if m:
+            stats["seed"] = int(m.group(1))
+            continue
+
+        # Match "  phase: shrink" or similar
+        m = re.search(r"phase\s*[:=]\s*(\w+)", stripped, re.IGNORECASE)
+        if m:
+            stats["final_phase"] = m.group(1)
+            continue
+
+    return stats if stats else None
+
+
+def _validate_python_syntax(code: str, label: str) -> None:
+    """Validate Python syntax without executing the code.
+
+    Args:
+        code: The Python code to validate.
+        label: A label for error messages (e.g., "candidate code", "property test code").
+
+    Raises:
+        PbtExecutionError: If the code has syntax errors.
+    """
+    if not code or not code.strip():
+        return
+    try:
+        compile(code, f"<{label}>", "exec")
+    except SyntaxError as exc:
+        raise PbtExecutionError(
+            f"Syntax error in {label}: {exc.msg} (line {exc.lineno})",
+            diagnostic={
+                "kind": "pbt_syntax_error",
+                "tool": "python",
+                "message": f"Syntax error in {label}: {exc.msg}",
+                "exit_code": 2,
+                "counterexample": None,
+                "line": exc.lineno,
+                "offset": exc.offset,
+                "text": exc.text,
+            },
+        ) from exc
+
+
+def _validate_property_test(code: str) -> None:
+    """Validate that the property test contains at least one @given decorator.
+
+    Args:
+        code: The property test code to validate.
+
+    Raises:
+        PbtExecutionError: If no @given decorators are found.
+    """
+    if not code or not code.strip():
+        raise PbtExecutionError(
+            "Property test code is empty or whitespace only",
+            diagnostic={
+                "kind": "pbt_no_tests_collected",
+                "tool": "pytest",
+                "message": "Property test code is empty or whitespace only",
+                "exit_code": 5,
+                "counterexample": None,
+            },
+        )
+
+    # Check for @given decorator (with optional whitespace)
+    import re
+    if not re.search(r"@\s*given\s*\(", code):
+        raise PbtExecutionError(
+            "Property test code contains no @given decorators",
+            diagnostic={
+                "kind": "pbt_no_tests_collected",
+                "tool": "pytest",
+                "message": (
+                    "Property test code contains no @given decorators; "
+                    "no property tests to run"
+                ),
+                "exit_code": 5,
+                "counterexample": None,
+            },
+        )
 
 
 def check_docker_pbt(
@@ -1183,6 +1863,10 @@ def check_docker_pbt(
     cleanup_runner: SubprocessRunner | None = None,
     image: str = SANDBOX_IMAGE,
     harness_filename: str = PBT_HARNESS_FILENAME,
+    seed: int | None = DEFAULT_PBT_SEED,
+    max_examples: int = DEFAULT_PBT_MAX_EXAMPLES,
+    deadline_ms: int | None = DEFAULT_PBT_DEADLINE_MS,
+    phases: tuple[str, ...] = DEFAULT_PBT_PHASES,
 ) -> WitnessEvidence | None:
     """Run the candidate + property test inside Docker; return PBT evidence if falsified.
 
@@ -1199,6 +1883,17 @@ def check_docker_pbt(
         return None
     if timeout <= 0:
         raise ValueError("timeout must be > 0")
+    if max_examples <= 0:
+        raise ValueError("max_examples must be > 0")
+    if deadline_ms is not None and deadline_ms <= 0:
+        raise ValueError("deadline_ms must be > 0 or None")
+
+    # Pre-Docker validation: check Python syntax for both candidate and property test
+    _validate_python_syntax(candidate_code, "candidate code")
+    _validate_python_syntax(property_test_code, "property test code")
+
+    # Validate that property test contains at least one @given decorator
+    _validate_property_test(property_test_code)
 
     execute = runner or _default_subprocess_runner
     cleanup_execute = cleanup_runner or execute
@@ -1212,7 +1907,15 @@ def check_docker_pbt(
         workdir = Path(tmp)
         harness_path = workdir / harness_filename
         harness_path.write_text(
-            build_pbt_harness(candidate_code, property_test_code), encoding="utf-8"
+            build_pbt_harness(
+                candidate_code,
+                property_test_code,
+                seed=seed,
+                max_examples=max_examples,
+                deadline_ms=deadline_ms,
+                phases=phases,
+            ),
+            encoding="utf-8",
         )
         _make_workspace_readable(workdir)
         command = build_docker_command(
@@ -1356,6 +2059,10 @@ def check_docker_pbt(
         image=image,
         harness_filename=harness_filename,
         cleanup=cleanup_record,
+        seed=seed,
+        max_examples=max_examples,
+        deadline_ms=deadline_ms,
+        phases=phases,
     )
 
 
@@ -1979,9 +2686,24 @@ def run_codeql_batch(
             stderr=stderr,
             command=command,
         )
-    return {
-        name: parse_sarif_findings(sarif_data, name) for name in safe_files
-    }
+    # Collect environment metadata for reproducibility
+    # safe_files is a dict mapping filenames to code
+    first_file = next(iter(safe_files)) if safe_files else "target.py"
+    workspace_root = Path(first_file).parent
+
+    env_metadata = build_environment_metadata(workspace_root)
+    manifest_issues = validate_manifests(workspace_root)
+
+    findings_by_file = {}
+    for name in safe_files:
+        findings = parse_sarif_findings(sarif_data, name)
+        # Add environment metadata to each finding
+        for finding in findings:
+            finding.payload["environment"] = env_metadata
+            finding.payload["manifest_issues"] = manifest_issues
+        findings_by_file[name] = findings
+
+    return findings_by_file
 
 
 def check_codeql(
@@ -2239,6 +2961,28 @@ def run_trial(
                 verdict=Verdict.FALSIFIED,
                 witness=evidence,
             )
+
+    # Tier 3: Differential verification against reference implementation.
+    reference_code = task.get("reference_code")
+    if reference_code and isinstance(reference_code, str) and reference_code.strip():
+        diff_evidence = _check_differential_verification(
+            task=task,
+            explicit_code=explicit_code,
+            language=language,
+            resolved_timeout=resolved_timeout,
+            subprocess_runner=resolved_pbt_runner,
+            now=resolved_now,
+        )
+        if diff_evidence is not None:
+            if diff_evidence.witness_type == "DIFFERENTIAL_VERIFICATION":
+                return TrialOutcome(
+                    trial_index=trial_index,
+                    seed=seed,
+                    verdict=Verdict.FALSIFIED,
+                    witness=diff_evidence,
+                )
+            # Diagnostic evidence from differential verification
+            diagnostics.append(("DIFFERENTIAL_DIAGNOSTIC", 3, diff_evidence.payload))
 
     if diagnostics:
         return _diagnostic_outcome(
