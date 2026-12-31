@@ -10,8 +10,6 @@ Run: python scripts/gen_sample_bundles.py
 
 from __future__ import annotations
 
-import json
-import uuid
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -19,7 +17,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from kernel.runner import build_bundle, save_bundle
 from kernel.schema import TrialOutcome, Verdict, WitnessEvidence
-from kernel.signer import generate_keypair, private_key_to_pem, public_key_to_pem, sign_bundle
+from kernel.signer import generate_keypair, public_key_to_pem, sign_bundle
 
 BUNDLES_DIR = Path("bundles")
 PUBLIC_KEY_PATH = BUNDLES_DIR / "public_key.pem"
