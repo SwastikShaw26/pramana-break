@@ -1,7 +1,8 @@
 """Tests for CW-07 Dependency and Environment Reproducibility.
 
 Covers:
-- Supported manifest detection (requirements.txt, pyproject.toml, poetry.lock, Pipfile.lock, package.json, package-lock.json)
+- Supported manifest detection (requirements.txt, pyproject.toml,
+  poetry.lock, Pipfile.lock, package.json, package-lock.json)
 - Lockfile detection
 - Missing manifests
 - Malformed manifests
@@ -19,23 +20,22 @@ from __future__ import annotations
 
 import json
 import subprocess
-import sys
-import tempfile
+import tomllib
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
 import pytest
 
+from kernel.schema import Verdict
 from modules import code_witness as cw
 from modules.dependency_env import (
     ManifestDetector,
-    ManifestType,
     build_environment_metadata,
     collect_dependency_metadata,
     get_platform_info,
-    get_python_version,
     get_python_implementation,
+    get_python_version,
     get_runtime_versions,
     parse_package_json,
     parse_package_lock_json,
@@ -46,8 +46,6 @@ from modules.dependency_env import (
     parse_yarn_lock,
     validate_manifests,
 )
-from kernel.schema import TrialOutcome, Verdict, WitnessEvidence
-
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -316,14 +314,14 @@ class TestMissingAndMalformedManifests:
         path = tmp_path / "pyproject.toml"
         path.write_text("invalid toml [[[")
         # Should raise or handle gracefully
-        with pytest.raises(Exception):
+        with pytest.raises((tomllib.TOMLDecodeError, ValueError, OSError)):
             parse_pyproject_toml(path)
 
     def test_malformed_json(self, tmp_path: Path) -> None:
         """Malformed JSON should not crash."""
         path = tmp_path / "package.json"
         path.write_text("{ invalid json")
-        with pytest.raises(Exception):
+        with pytest.raises((json.JSONDecodeError, ValueError, OSError)):
             parse_package_json(path)
 
 
@@ -486,12 +484,6 @@ class TestEvidenceMetadataPreservation:
             return subprocess.CompletedProcess(argv, 0, stdout=json.dumps(sarif_data), stderr="")
         return runner
 
-    def test_pbt_evidence_includes_environment(self) -> None:
-        """PBT evidence should include environment metadata."""
-        # This is tested in test_secure_execution.py and test_code_witness.py
-        # through integration tests
-        pass
-
     def test_codeql_evidence_includes_environment(self, tmp_path: Path) -> None:
         """CodeQL evidence should include environment metadata."""
         # Create a simple SARIF with a finding
@@ -558,20 +550,25 @@ class TestNoArbitraryHostInstallation:
         """Verify no pip install is called during verification."""
         # The code_witness module only uses Docker for execution
         # and never installs dependencies on the host
-        import modules.code_witness as cw
         import inspect
+
+        import modules.code_witness as cw
 
         # Check that check_docker_pbt doesn't call pip install
         source = inspect.getsource(cw.check_docker_pbt)
         assert "pip install" not in source.lower()
         # Uses Docker via the runner parameter - check full source
-        full_source = inspect.getsource(cw.check_docker_pbt) + inspect.getsource(cw._default_subprocess_runner)
+        full_source = (
+            inspect.getsource(cw.check_docker_pbt)
+            + inspect.getsource(cw._default_subprocess_runner)
+        )
         assert "docker run" in full_source.lower() or "docker" in full_source.lower()
 
     def test_codeql_no_npm_install(self) -> None:
         """Verify CodeQL doesn't call npm install on host."""
-        import modules.code_witness as cw
         import inspect
+
+        import modules.code_witness as cw
 
         source = inspect.getsource(cw.run_codeql_batch)
         assert "npm install" not in source.lower()
@@ -660,7 +657,9 @@ class TestRegressionCW01CW06:
 
     def test_cw02_pbt_still_works(self) -> None:
         """CW-02: Tier-1 PBT detection still works."""
-        def pbt_counterexample(args: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def pbt_counterexample(
+            args: list[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")

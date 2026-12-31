@@ -984,7 +984,9 @@ class TestNoUnsupportedVerified:
 
     def test_clean_codeql_allows_verified(self) -> None:
         """Clean CodeQL (no findings) should allow VERDICT.VERIFIED when other tiers pass."""
-        def clean_codeql(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def clean_codeql(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
@@ -1014,7 +1016,9 @@ class TestNoUnsupportedVerified:
                 trial_index=0,
                 seed=0,
                 codeql_runner=clean_codeql,
-                subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="1 passed", stderr=""),
+                subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(
+                    a, 0, stdout="1 passed", stderr=""
+                ),
                 now=FIXED_NOW,
             )
             assert outcome.verdict is Verdict.VERIFIED
@@ -1162,7 +1166,11 @@ class TestCodeQLIntegration:
             "prompt": "Test",
             "candidate_code": PY_SQL_INJECTION,
             "reference_code": PY_CLEAN_CODE,
-            "property_test_code": "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(x): assert True",
+            "property_test_code": (
+                "from hypothesis import given, strategies as st\n"
+                "@given(st.integers())\n"
+                "def test_f(x): assert True"
+            ),
         }
         outcome = cw.run_trial(
             task,
@@ -1208,7 +1216,9 @@ class TestCodeQLIntegration:
                 trial_index=0,
                 seed=0,
                 codeql_runner=codeql_runner,
-                subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="1 passed", stderr=""),
+                subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(
+                    a, 0, stdout="1 passed", stderr=""
+                ),
                 now=FIXED_NOW,
             )
         
@@ -1225,7 +1235,9 @@ class TestCodeQLIntegration:
             codeql_called = True
             return subprocess.CompletedProcess(args, 0, stdout="{}", stderr="")
 
-        def pbt_counterexample(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def pbt_counterexample(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
@@ -1242,7 +1254,11 @@ class TestCodeQLIntegration:
             "language": "python",
             "prompt": "Test",
             "candidate_code": "def f(x): return 0",
-            "property_test_code": "from hypothesis import given, strategies as st\n@given(st.integers(min_value=1))\ndef test_positive(value): assert f(value) > 0",
+            "property_test_code": (
+                "from hypothesis import given, strategies as st\n"
+                "@given(st.integers(min_value=1))\n"
+                "def test_positive(value): assert f(value) > 0"
+            ),
         }
         outcome = cw.run_trial(
             task,
@@ -1378,7 +1394,9 @@ class TestRegressionCW01CW02CW04:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(argv, 0, stdout="1 passed\n", stderr="")
 
-        def clean_codeql(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def clean_codeql(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
@@ -1403,7 +1421,9 @@ class TestRegressionCW01CW02CW04:
 
     def test_cw02_pbt_still_works(self) -> None:
         """CW-02: Tier-1 PBT detection still works."""
-        def pbt_counterexample(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def pbt_counterexample(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
@@ -1415,7 +1435,9 @@ class TestRegressionCW01CW02CW04:
             )
             return subprocess.CompletedProcess(argv, 1, stdout=output, stderr="")
 
-        def clean_codeql(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def clean_codeql(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
@@ -1455,7 +1477,9 @@ class TestRegressionCW01CW02CW04:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(argv, 0, stdout="1 passed\n", stderr="")
 
-        def clean_codeql(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def clean_codeql(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")

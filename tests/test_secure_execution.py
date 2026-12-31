@@ -293,8 +293,12 @@ class TestHostPathAccessPrevention:
 
     def test_run_codeql_batch_validates_all_filenames(self) -> None:
         """run_codeql_batch should validate all filenames."""
-        def dummy_runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
-            return subprocess.CompletedProcess(args, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr="")
+        def dummy_runner(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
+            return subprocess.CompletedProcess(
+                args, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
+            )
 
         with pytest.raises(ValueError):
             cw.run_codeql_batch({"../escape.py": "x = 1"}, runner=dummy_runner)
@@ -315,7 +319,9 @@ class TestCrossJobIsolation:
 
     def test_unique_profile_ids_in_harness(self) -> None:
         """Hypothesis profile IDs should be unique per harness generation."""
-        harnesses = {cw.build_pbt_harness("def f(): pass", "def test(): assert True") for _ in range(100)}
+        harnesses = {
+            cw.build_pbt_harness("def f(): pass", "def test(): assert True") for _ in range(100)
+        }
         assert len(harnesses) == 100
 
     def test_unique_codeql_container_names(self) -> None:
@@ -518,7 +524,9 @@ class TestDockerUnavailable:
             trial_index=0,
             seed=0,
             subprocess_runner=missing_docker,
-            codeql_runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""),
+            codeql_runner=lambda *a, **k: subprocess.CompletedProcess(
+                a, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
+            ),
             now=FIXED_NOW,
         )
         assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
@@ -535,12 +543,17 @@ class TestInterruptedExecution:
 
     def test_pbt_syntax_error_is_diagnostic(self) -> None:
         """Syntax errors should produce structured diagnostic, not FALSIFIED."""
-        def syntax_failure(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def syntax_failure(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
 
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(
-                args, 2, stdout="ERROR collecting test_target.py\nE   SyntaxError: invalid syntax\n", stderr=""
+                args,
+                2,
+                stdout="ERROR collecting test_target.py\nE   SyntaxError: invalid syntax\n",
+                stderr="",
             )
 
         with pytest.raises(cw.PbtExecutionError) as exc_info:
@@ -555,12 +568,17 @@ class TestInterruptedExecution:
 
     def test_pbt_collection_error_is_diagnostic(self) -> None:
         """Collection errors should produce structured diagnostic."""
-        def collection_error(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def collection_error(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
 
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(
-                args, 2, stdout="ERROR collecting test_target.py\nE   ImportError: No module named 'xyz'\n", stderr=""
+                args,
+                2,
+                stdout="ERROR collecting test_target.py\nE   ImportError: No module named 'xyz'\n",
+                stderr="",
             )
 
         with pytest.raises(cw.PbtExecutionError) as exc_info:
@@ -574,7 +592,9 @@ class TestInterruptedExecution:
 
     def test_pbt_internal_error_is_diagnostic(self) -> None:
         """Internal pytest errors should produce structured diagnostic."""
-        def internal_error(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def internal_error(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
 
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
@@ -628,7 +648,9 @@ class TestWorkspaceCleanup:
         """Container should be cleaned up on success."""
         cleanup_called = False
 
-        def cleanup_runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def cleanup_runner(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             nonlocal cleanup_called
             if args[:2] == ["docker", "rm"]:
                 cleanup_called = True
@@ -652,14 +674,18 @@ class TestWorkspaceCleanup:
         """Container should be cleaned up on failure."""
         cleanup_called = False
 
-        def cleanup_runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def cleanup_runner(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             nonlocal cleanup_called
             if args[:2] == ["docker", "rm"]:
                 cleanup_called = True
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
-        def failing_runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def failing_runner(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(
@@ -669,7 +695,11 @@ class TestWorkspaceCleanup:
         with pytest.raises(cw.PbtExecutionError):
             cw.check_docker_pbt(
                 "def f(x): return 0",
-                "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test(x): assert f(x) > 0",
+                (
+                    "from hypothesis import given, strategies as st\n"
+                    "@given(st.integers())\n"
+                    "def test(x): assert f(x) > 0"
+                ),
                 runner=failing_runner,
                 cleanup_runner=cleanup_runner,
             )
@@ -677,7 +707,9 @@ class TestWorkspaceCleanup:
 
     def test_pbt_cleanup_failure_is_diagnostic(self) -> None:
         """Cleanup failure should produce structured diagnostic."""
-        def cleanup_fails(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def cleanup_fails(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(
                     args, 1, stdout="", stderr="Error: cannot remove container"
@@ -695,7 +727,9 @@ class TestWorkspaceCleanup:
 
     def test_pbt_cleanup_missing_container_is_ok(self) -> None:
         """Missing container during cleanup should be treated as success."""
-        def missing_cleanup(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def missing_cleanup(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
 
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(
@@ -707,7 +741,9 @@ class TestWorkspaceCleanup:
         result = cw.check_docker_pbt(
             CANDIDATE_BASIC,
             PROPERTY_TEST_BASIC,
-            runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="1 passed\n", stderr=""),
+            runner=lambda *a, **k: subprocess.CompletedProcess(
+                a, 0, stdout="1 passed\n", stderr=""
+            ),
             cleanup_runner=missing_cleanup,
         )
         assert result is None
@@ -716,7 +752,9 @@ class TestWorkspaceCleanup:
         """CodeQL container should be cleaned up on success."""
         cleanup_called = False
 
-        def cleanup_runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def cleanup_runner(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             nonlocal cleanup_called
             if args[:2] == ["docker", "rm"]:
                 cleanup_called = True
@@ -740,7 +778,9 @@ class TestWorkspaceCleanup:
 
     def test_codeql_cleanup_failure_is_diagnostic(self) -> None:
         """CodeQL cleanup failure should produce diagnostic."""
-        def cleanup_fails(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def cleanup_fails(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(
                     args, 1, stdout="", stderr="Error: cannot remove container"
@@ -770,7 +810,9 @@ class TestMaliciousInputHandling:
             cw.check_docker_pbt(
                 "def f(:\n    pass\n",
                 PROPERTY_TEST_BASIC,
-                runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="1 passed\n", stderr=""),
+                runner=lambda *a, **k: subprocess.CompletedProcess(
+                    a, 0, stdout="1 passed\n", stderr=""
+                ),
             )
         diagnostic = exc_info.value.diagnostic
         assert diagnostic["kind"] == "pbt_syntax_error"
@@ -782,7 +824,9 @@ class TestMaliciousInputHandling:
             cw.check_docker_pbt(
                 "def f(): return 1",
                 "def test(:\n    pass\n",
-                runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="1 passed\n", stderr=""),
+                runner=lambda *a, **k: subprocess.CompletedProcess(
+                    a, 0, stdout="1 passed\n", stderr=""
+                ),
             )
         diagnostic = exc_info.value.diagnostic
         assert diagnostic["kind"] == "pbt_syntax_error"
@@ -793,7 +837,9 @@ class TestMaliciousInputHandling:
             cw.check_docker_pbt(
                 "def f(): return 1",
                 "def test(): assert True\n",
-                runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="1 passed\n", stderr=""),
+                runner=lambda *a, **k: subprocess.CompletedProcess(
+                    a, 0, stdout="1 passed\n", stderr=""
+                ),
             )
         diagnostic = exc_info.value.diagnostic
         assert diagnostic["kind"] == "pbt_no_tests_collected"
@@ -815,12 +861,16 @@ class TestMaliciousInputHandling:
 
     def test_codeql_rejects_empty_files(self) -> None:
         """CodeQL should reject empty file mappings."""
-        result = cw.run_codeql_batch({}, runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="{}", stderr=""))
+        result = cw.run_codeql_batch(
+            {}, runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="{}", stderr="")
+        )
         assert result == {}
 
     def test_codeql_rejects_empty_code(self) -> None:
         """check_codeql should return None for empty code."""
-        result = cw.check_codeql("", runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="{}", stderr=""))
+        result = cw.check_codeql(
+            "", runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="{}", stderr="")
+        )
         assert result is None
 
     def test_codeql_rejects_invalid_filename(self) -> None:
@@ -858,7 +908,9 @@ class TestInfrastructureFailureClassification:
             trial_index=0,
             seed=0,
             subprocess_runner=missing_docker,
-            codeql_runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""),
+            codeql_runner=lambda *a, **k: subprocess.CompletedProcess(
+                a, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
+            ),
             now=FIXED_NOW,
         )
         assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
@@ -885,7 +937,9 @@ class TestInfrastructureFailureClassification:
             trial_index=0,
             seed=0,
             codeql_runner=timeout_runner,
-            subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="1 passed\n", stderr=""),
+            subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(
+                a, 0, stdout="1 passed\n", stderr=""
+            ),
             now=FIXED_NOW,
         )
         assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
@@ -912,7 +966,9 @@ class TestInfrastructureFailureClassification:
             trial_index=0,
             seed=0,
             subprocess_runner=timeout_runner,
-            codeql_runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""),
+            codeql_runner=lambda *a, **k: subprocess.CompletedProcess(
+                a, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
+            ),
             now=FIXED_NOW,
         )
         assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
@@ -920,7 +976,9 @@ class TestInfrastructureFailureClassification:
 
     def test_syntax_error_never_verified(self) -> None:
         """Syntax errors should never produce VERIFIED."""
-        def syntax_failure(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def syntax_failure(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
 
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
@@ -944,7 +1002,9 @@ class TestInfrastructureFailureClassification:
             trial_index=0,
             seed=0,
             subprocess_runner=syntax_failure,
-            codeql_runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""),
+            codeql_runner=lambda *a, **k: subprocess.CompletedProcess(
+                a, 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
+            ),
             now=FIXED_NOW,
         )
         assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
@@ -952,7 +1012,9 @@ class TestInfrastructureFailureClassification:
 
     def test_diagnostic_sanitization_no_secrets(self) -> None:
         """Diagnostics should not expose secrets or host information."""
-        def failing_docker(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def failing_docker(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
 
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
@@ -972,12 +1034,17 @@ class TestInfrastructureFailureClassification:
 
     def test_codeql_diagnostic_sanitization(self) -> None:
         """CodeQL diagnostics should be sanitized."""
-        def failing_docker(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def failing_docker(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
 
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(
-                args, 125, stdout="", stderr="Unable to find image 'pramana-codeql-sandbox:latest' locally"
+                args,
+                125,
+                stdout="",
+                stderr="Unable to find image 'pramana-codeql-sandbox:latest' locally",
             )
 
         with pytest.raises(cw.CodeQLUnavailableError) as exc_info:
@@ -1017,7 +1084,9 @@ class TestRegressionCW01CW02CW04CW05:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(args, 0, stdout="1 passed\n", stderr="")
 
-        def clean_codeql(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def clean_codeql(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
 
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
@@ -1042,7 +1111,9 @@ class TestRegressionCW01CW02CW04CW05:
 
     def test_cw02_pbt_still_works(self) -> None:
         """CW-02: Tier-1 PBT detection still works."""
-        def pbt_counterexample(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def pbt_counterexample(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
 
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
@@ -1054,7 +1125,9 @@ class TestRegressionCW01CW02CW04CW05:
             )
             return subprocess.CompletedProcess(args, 1, stdout=output, stderr="")
 
-        def clean_codeql(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def clean_codeql(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
 
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
@@ -1094,7 +1167,9 @@ class TestRegressionCW01CW02CW04CW05:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(args, 0, stdout="1 passed\n", stderr="")
 
-        def clean_codeql(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def clean_codeql(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
 
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
@@ -1133,7 +1208,9 @@ class TestRegressionCW01CW02CW04CW05:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(args, 0, stdout="1 passed\n", stderr="")
 
-        def codeql_finding(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def codeql_finding(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
 
             if args[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(args, 0, stdout="", stderr="")

@@ -1,7 +1,8 @@
 """Tests for CW-08 Evidence Integrity and Signature Verification.
 
 Covers:
-- Evidence retains relevant inputs, outputs, counterexamples, seeds, environment details, tool versions, and execution configuration.
+- Evidence retains relevant inputs, outputs, counterexamples, seeds,
+  environment details, tool versions, and execution configuration.
 - Evidence integrity is verifiable and tampering or corruption is detected.
 - Missing signing keys or failed signature verification cannot silently produce trusted evidence.
 - PII masking remains safe and fail-closed.
@@ -274,7 +275,7 @@ class TestEvidenceIntegrity:
         platform = get_platform_info()
 
         assert "python" in runtime
-        assert "platform" in platform
+        assert "system" in platform
 
         witness = WitnessEvidence(
             witness_type="DIFFERENTIAL_VERIFICATION",
@@ -298,7 +299,7 @@ class TestEvidenceIntegrity:
 # ---------------------------------------------------------------------------
 
 
-class TestEvidenceIntegrity:
+class TestEvidenceIntegrityTampering:
     """Tests that evidence integrity is verifiable and tampering/corruption is detected."""
 
     def test_bundle_signature_verification_success(self) -> None:
@@ -562,18 +563,27 @@ class TestIncompleteExecutionNotVerified:
     def test_pbt_syntax_error_is_human_review(self) -> None:
         """Syntax error in candidate code produces HUMAN_REVIEW_REQUIRED."""
 
-        def syntax_failure_runner(args: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def syntax_failure_runner(
+            args: list[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(
-                argv, 2, stdout="ERROR collecting test_target.py\nE   SyntaxError: invalid syntax\n", stderr=""
+                argv,
+                2,
+                stdout="ERROR collecting test_target.py\nE   SyntaxError: invalid syntax\n",
+                stderr="",
             )
 
         with pytest.raises(cw.PbtExecutionError) as exc_info:
             cw.check_docker_pbt(
                 "def f(:\n    pass\n",
-                "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test(x): assert True\n",
+                (
+                    "from hypothesis import given, strategies as st\n"
+                    "@given(st.integers())\n"
+                    "def test(x): assert True"
+                ),
                 runner=syntax_failure_runner,
             )
 
@@ -589,7 +599,11 @@ class TestIncompleteExecutionNotVerified:
         with pytest.raises(cw.SandboxTimeoutError) as exc_info:
             cw.check_docker_pbt(
                 "def f(): return 1",
-                "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(x): assert True",
+                (
+                    "from hypothesis import given, strategies as st\n"
+                    "@given(st.integers())\n"
+                    "def test_f(x): assert True"
+                ),
                 timeout=0.25,
                 runner=timing_out_runner,
             )
@@ -620,7 +634,11 @@ class TestIncompleteExecutionNotVerified:
         with pytest.raises(cw.PbtExecutionError) as exc_info:
             cw.check_docker_pbt(
                 "def f(): return 1/0",
-                "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(x): f()",
+                (
+                    "from hypothesis import given, strategies as st\n"
+                    "@given(st.integers())\n"
+                    "def test_f(x): f()"
+                ),
                 runner=runtime_failure,
             )
 
@@ -692,7 +710,9 @@ class TestVerdictCorrectness:
                 trial_index=0,
                 seed=0,
                 subprocess_runner=pbt_syntax,
-                codeql_runner=lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("docker not found")),
+                codeql_runner=lambda *a, **k: (_ for _ in ()).throw(
+                FileNotFoundError("docker not found")
+            ),
             )
 
         assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
@@ -723,7 +743,11 @@ class TestInfrastructureFailuresDistinguishable:
         with pytest.raises(cw.SandboxUnavailableError) as exc_info:
             cw.check_docker_pbt(
                 "def f(x): return x",
-                "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(x): assert f(x) == x",
+                (
+                    "from hypothesis import given, strategies as st\n"
+                    "@given(st.integers())\n"
+                    "def test_f(x): assert f(x) == x"
+                ),
                 runner=missing_docker,
             )
 
@@ -787,42 +811,15 @@ class TestInfrastructureFailuresDistinguishable:
             subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(
                 list(a), 0, stdout="1 passed\n", stderr=""
             ),
-            codeql_runner=lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("docker not found")),
-        )
-        assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
-        assert outcome.verdict is not Verdict.VERIFIED
-
-    def test_pbt_timeout_never_verified(self) -> None:
-        """PBT timeout should never produce VERIFIED."""
-
-        def timeout_runner(args: list[str], *, timeout: float) -> None:
-            raise subprocess.TimeoutExpired(list(args), timeout)
-
-        task = {
-            "task_id": "TEST",
-            "language": "python",
-            "prompt": "Test",
-            "candidate_code": "def f(): return 1",
-            "property_test_code": (
-                "from hypothesis import given, strategies as st\n"
-                "@given(st.integers())\n"
-                "def test_f(x): assert True\n"
+            codeql_runner=lambda *a, **k: (_ for _ in ()).throw(
+                FileNotFoundError("docker not found")
             ),
-        }
-        outcome = cw.run_trial(
-            task,
-            trial_index=0,
-            seed=0,
-            subprocess_runner=timeout_runner,
-            codeql_runner=lambda *a, **k: subprocess.CompletedProcess(
-            list(a), 0, stdout=json.dumps({"version": "2.1.0", "runs": []}), stderr=""
-        ),
         )
         assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
         assert outcome.verdict is not Verdict.VERIFIED
 
-    def test_codeql_unavailable_is_human_review_not_verified(self) -> None:
-        """CodeQL unavailability produces HUMAN_REVIEW_REQUIRED, not VERIFIED."""
+    def test_codeql_runner_unavailable_is_human_review(self) -> None:
+        """CodeQL runner unavailability produces HUMAN_REVIEW_REQUIRED, not VERIFIED."""
 
         def missing_docker(args: list[str], *, timeout: float) -> None:
             raise FileNotFoundError("docker not found")
@@ -845,7 +842,9 @@ class TestInfrastructureFailuresDistinguishable:
             subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(
                 list(a), 0, stdout="1 passed\n", stderr=""
             ),
-            codeql_runner=lambda *a, **k: (_ for _ in ()).throw(FileNotFoundError("docker not found")),
+            codeql_runner=lambda *a, **k: (_ for _ in ()).throw(
+                FileNotFoundError("docker not found")
+            ),
         )
         assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
         assert outcome.verdict is not Verdict.VERIFIED
@@ -858,13 +857,20 @@ class TestInfrastructureFailuresDistinguishable:
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(
-                argv, 2, stdout="ERROR collecting test_target.py\nE   SyntaxError: invalid syntax\n", stderr=""
+                argv,
+                2,
+                stdout="ERROR collecting test_target.py\nE   SyntaxError: invalid syntax\n",
+                stderr="",
             )
 
         with pytest.raises(cw.PbtExecutionError) as exc_info:
             cw.check_docker_pbt(
                 "def f(:\n    pass\n",
-                "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): assert True\n",
+                (
+                    "from hypothesis import given, strategies as st\n"
+                    "@given(st.integers())\n"
+                    "def test_f(value): assert True"
+                ),
                 runner=syntax_failure,
             )
 
@@ -891,11 +897,14 @@ class TestCW08Additional:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(argv, 0, stdout="1 passed\n", stderr="")
 
+        candidate = "def add(a, b): return a + b"
+        prop_test = (
+            "from hypothesis import given, strategies as st\n"
+            "@given(st.integers())\n"
+            "def test_add(a, b): assert add(a, b) == a + b"
+        )
         evidence = cw.check_docker_pbt(
-            "def add(a, b): return a + b",
-            "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_add(a, b): assert add(a, b) == a + b",
-            timeout=15.0,
-            runner=fake_runner,
+            candidate, prop_test, timeout=15.0, runner=fake_runner
         )
 
         assert evidence is None  # No counterexample = pass
@@ -913,7 +922,7 @@ class TestCW08Additional:
             "  seed: 1234567890\n"
         )
 
-        with pytest.raises(cw.PbtExecutionError) as exc_info:
+        with pytest.raises(cw.PbtExecutionError):
             cw._classify_pytest_failure(
                 returncode=1,
                 stdout=stdout,
@@ -954,7 +963,9 @@ class TestCW08Additional:
     def test_seed_reproducibility(self) -> None:
         """Same seed produces same counterexample."""
 
-        def counterexample_runner(args: list[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def counterexample_runner(
+            args: list[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
@@ -967,24 +978,29 @@ class TestCW08Additional:
             return subprocess.CompletedProcess(argv, 1, stdout=output, stderr="")
 
         # Run twice with same seed
+        prop_test = (
+            "from hypothesis import given, strategies as st\n"
+            "@given(st.integers(min_value=1))\n"
+            "def test_positive(value): assert f(value) > 0"
+        )
+        candidate = "def f(x): return 0"
+
         evidence1 = cw.check_docker_pbt(
-            "def f(x): return 0",
-            "from hypothesis import given, strategies as st\n@given(st.integers(min_value=1))\ndef test_positive(value): assert f(value) > 0",
-            seed=42,
-            runner=counterexample_runner,
+            candidate, prop_test, seed=42, runner=counterexample_runner
         )
 
         evidence2 = cw.check_docker_pbt(
-            "def f(x): return 0",
-            "from hypothesis import given, strategies as st\n@given(st.integers(min_value=1))\ndef test_positive(value): assert f(value) > 0",
-            seed=42,
-            runner=counterexample_runner,
+            candidate, prop_test, seed=42, runner=counterexample_runner
         )
 
         assert evidence1 is not None
         assert evidence2 is not None
         assert evidence1.payload["counterexample"] == evidence2.payload["counterexample"]
-        assert evidence1.payload["hypothesis"]["settings"]["seed"] == evidence2.payload["hypothesis"]["settings"]["seed"] == 42
+        assert (
+            evidence1.payload["hypothesis"]["settings"]["seed"]
+            == evidence2.payload["hypothesis"]["settings"]["seed"]
+            == 42
+        )
 
 
 if __name__ == "__main__":
