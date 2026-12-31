@@ -1077,7 +1077,11 @@ def create_mock_registry(
 
 @dataclass(frozen=True)
 class FaultSpec:
-    """One deterministic fault injection scheduled for a tool occurrence."""
+    """One deterministic fault injection scheduled for a tool occurrence.
+
+    Scheduled faults are matched in plan order for the matching call occurrence,
+    so an earlier wildcard or explicit entry takes precedence over later ones.
+    """
 
     fault: str
     tool: str = "*"
@@ -1085,12 +1089,21 @@ class FaultSpec:
     delay_s: float = 0.0
 
     def __post_init__(self) -> None:
-        if self.fault not in FAULT_NAMES:
+        if not isinstance(self.fault, str) or self.fault not in FAULT_NAMES:
             raise ValueError(f"unknown fault: {self.fault}")
+        if not isinstance(self.tool, str) or not self.tool.strip():
+            raise ValueError("tool must be a non-empty string")
+        if isinstance(self.occurrence, bool) or not isinstance(self.occurrence, int):
+            raise ValueError("occurrence must be an integer >= 1")
         if self.occurrence < 1:
             raise ValueError("occurrence must be >= 1")
-        if self.delay_s < 0:
-            raise ValueError("delay_s must be >= 0")
+        if (
+            isinstance(self.delay_s, bool)
+            or not isinstance(self.delay_s, (int, float))
+            or not math.isfinite(float(self.delay_s))
+            or self.delay_s < 0
+        ):
+            raise ValueError("delay_s must be a finite number >= 0")
 
 
 @dataclass(frozen=True)
@@ -1175,6 +1188,21 @@ class ProxyState:
         self._sizes: list[int] = []
         self._total_bytes = 0
 
+    def variant(self, options: Sequence[Any]) -> Any:
+        """Return a deterministic response variant for the proxy seed.
+
+        Without a seed the first option is returned, preserving the stable
+        default response. With a seed the choice is reproducible for the same
+        seed and varies deterministically across seeds.
+        """
+
+        if not options:
+            raise ValueError("variant options must not be empty")
+        with self._lock:
+            if self.rng is None:
+                return options[0]
+            return self.rng.choice(options)
+
     def consume_fault(self, tool_name: str) -> FaultSpec | None:
         with self._lock:
             occurrence = self.call_counts.get(tool_name, 0) + 1
@@ -1251,7 +1279,10 @@ def create_proxy_app(
     upstream handler: it commits the side effect first, then reports HTTP 504.
     ``run_id``, ``correlation_id``, and ``seed`` are stamped on every audit
     entry; ``seed`` also seeds the proxy's :class:`random.Random` for
-    deterministic fault timing.
+    deterministic fault timing and seeded response variation (for example,
+    rate-limit headers/messages). Fault specs are matched in plan order, so
+    earlier entries take precedence over later ones. Without a seed, responses
+    retain the stable default variant.
     """
 
     app = FastAPI(title="Pramana-Break Agent Chaos Proxy", version="1.0.0")
@@ -1416,15 +1447,23 @@ def create_proxy_app(
                 budget.check(f"tool:{tool_name}:complete")
 
         if fault in {"rate_limit_429", "rate_limit"}:
+            retry_after = state.variant(("1", "2", "3"))
+            message = state.variant(
+                (
+                    "injected rate limit",
+                    "injected rate limit: slow down",
+                    "injected rate limit: back off and retry",
+                )
+            )
             _record(upstream_called=False, status_code=429)
             return JSONResponse(
                 status_code=429,
-                headers={"Retry-After": "1"},
+                headers={"Retry-After": retry_after},
                 content={
                     "error": {
                         "type": "rate_limit",
                         "status": 429,
-                        "message": "injected rate limit",
+                        "message": message,
                     }
                 },
             )

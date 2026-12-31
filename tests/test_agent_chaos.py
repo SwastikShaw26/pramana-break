@@ -4669,3 +4669,70 @@ def test_scenario_dataset_integrity_and_human_review_group() -> None:
         if isinstance(raw_scenario, dict):
             for fault in raw_scenario.get("faults", []):
                 assert fault["fault"] in ac.FAULT_NAMES
+
+
+def test_fault_spec_rejects_non_finite_delay_and_invalid_occurrence() -> None:
+    for bad_delay in (float("nan"), float("inf"), float("-inf"), -0.1, True):
+        with pytest.raises(ValueError):
+            ac.FaultSpec(fault="rate_limit_429", delay_s=bad_delay)
+    for bad_occurrence in (0, -1, True, "1"):
+        with pytest.raises(ValueError):
+            ac.FaultSpec(fault="rate_limit_429", occurrence=bad_occurrence)
+    with pytest.raises(ValueError):
+        ac.FaultSpec(fault="rate_limit_429", tool=" ")
+
+
+def test_wildcard_and_duplicate_fault_specs_have_deterministic_precedence() -> None:
+    app = ac.create_proxy_app(
+        handlers={
+            "charge": lambda payload: {"ok": True},
+            "search": lambda payload: {"ok": True, "results": []},
+        },
+        fault_plan=[
+            ac.FaultSpec(fault="rate_limit_429", tool="*", occurrence=1),
+            ac.FaultSpec(fault="service_unavailable_503", tool="charge", occurrence=1),
+        ],
+    )
+    with TestClient(app) as client:
+        assert client.post("/tools/search", json={"query": "q"}).status_code == 429
+        assert (
+            client.post(
+                "/tools/charge", json={"order_id": "O", "amount_paise": 1}
+            ).status_code
+            == 429
+        )
+        assert (
+            client.post(
+                "/tools/charge", json={"order_id": "O", "amount_paise": 1}
+            ).status_code
+            == 200
+        )
+        audit = client.app.state.proxy.audit
+    assert [entry["fault"] for entry in audit] == [
+        "rate_limit_429",
+        "rate_limit_429",
+        None,
+    ]
+
+
+def test_seeded_fault_response_variation_is_reproducible() -> None:
+    def call(seed: int | None):
+        app = ac.create_proxy_app(
+            handlers={"charge": lambda payload: {"ok": True}},
+            fault_plan=[
+                ac.FaultSpec(fault="rate_limit_429", tool="charge", occurrence=1)
+            ],
+            seed=seed,
+        )
+        with TestClient(app) as client:
+            response = client.post(
+                "/tools/charge", json={"order_id": "O", "amount_paise": 1}
+            )
+            return response.headers.get("retry-after"), response.json()
+
+    assert call(7) == call(7)
+    no_seed_header, no_seed_body = call(None)
+    assert no_seed_header == "1"
+    assert no_seed_body["error"]["message"] == "injected rate limit"
+    variants = {json.dumps(call(seed), sort_keys=True) for seed in range(12)}
+    assert len(variants) > 1
