@@ -60,6 +60,20 @@ The LLM client defaults to `deepseek/deepseek-v4.1-flash-1214:free` via OpenRout
 caches identical requests under `.llm_cache/` (disable with `PRAMANA_ENABLE_CACHE=false`).
 HTTP 429/503 responses are retried with exponential backoff.
 
+## Deploy on Render
+
+The repository includes a Render Blueprint (`render.yaml`) for a native Python web
+service. Push the branch, then in Render choose **New > Blueprint**, connect the
+repository, and apply the blueprint. When prompted, set `PRAMANA_HMAC_SALT` to a
+long random private value. Optionally add `OPENROUTER_API_KEY` in the service's
+environment settings for live LLM modes; deterministic offline workflows run without it.
+
+Render serves the app on `$PORT`; the start command binds Streamlit to `0.0.0.0`
+with headless mode enabled. On Render's free tier the filesystem is ephemeral, so
+saved bundles/local history do not persist across restarts or deploys. Code Witness's
+Docker sandbox requires a Docker daemon, which is unavailable inside a Render web
+service; those checks report unavailable/inconclusive rather than running on the host.
+
 ## Team split (3 branches, 3 owners)
 
 | Branch | Owner | Scope |
