@@ -4736,3 +4736,104 @@ def test_seeded_fault_response_variation_is_reproducible() -> None:
     assert no_seed_body["error"]["message"] == "injected rate limit"
     variants = {json.dumps(call(seed), sort_keys=True) for seed in range(12)}
     assert len(variants) > 1
+
+
+def test_run_trial_abstains_on_malformed_configuration_inputs() -> None:
+    base_task = {
+        "task_id": "BAD-CONFIG",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-BAD", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    cases = [
+        ({**base_task, "tool_payload": ["not", "a", "mapping"]}, {}),
+        (base_task, {"permitted_tools": ["unknown_tool"]}),
+        (
+            {
+                **base_task,
+                "fault_scenario": {"name": "bad", "faults": ["not-a-fault"]},
+            },
+            {},
+        ),
+    ]
+    for task, kwargs in cases:
+        outcome = ac.run_trial(task, trial_index=0, seed=0, **kwargs)
+        assert outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+        assert outcome.witness is not None
+        assert outcome.witness.witness_type == "agent_chaos_infrastructure_error"
+        assert ac.witness_failure_origin(outcome.witness) == "infrastructure"
+
+
+def test_run_trial_abstains_when_adapter_returns_non_mapping() -> None:
+    class BadAdapter:
+        name = "bad-output"
+
+        def run(self, task, *, client=None):
+            return []
+
+    outcome = ac.run_trial(
+        {
+            "task_id": "BAD-ADAPTER-OUTPUT",
+            "fault": "rate_limit_429",
+            "tool": "charge",
+            "tool_payload": {"order_id": "ORD-BAD", "amount_paise": 100},
+            "expected_effect": "mutate",
+        },
+        trial_index=0,
+        seed=0,
+        adapter=BadAdapter(),
+    )
+    assert outcome.verdict is Verdict.CALIBRATED_ABSTENTION
+    assert outcome.witness is not None
+    assert ac.witness_failure_origin(outcome.witness) == "infrastructure"
+
+
+def test_compare_agent_versions_forwards_permitted_tools_and_limits() -> None:
+    task = {
+        "task_id": "COMPARE-CONTEXT",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-CMP", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    comparison = ac.compare_agent_versions(
+        task,
+        [ac.PilotAgentAdapter(), _CustomChargeAdapter()],
+        k=2,
+        permitted_tools=[],
+        limits=ac.ExecutionLimits(timeout_s=10.0, cpu_s=5.0, memory_mb=128.0),
+    )
+    for name in ("pilot", "custom-offline"):
+        assert comparison[name]["verdict_counts"] == {"CALIBRATED_ABSTENTION": 2}
+        assert comparison[name]["consistency"]["consistent"] is True
+
+
+def test_run_k_trials_rejects_non_positive_k() -> None:
+    with pytest.raises(ValueError):
+        ac.run_k_trials(_chaos_task(), k=0)
+    with pytest.raises(ValueError):
+        ac.run_k_trials(_chaos_task(), k=-1)
+
+
+def test_permission_registry_metadata_revoke_and_handler_error() -> None:
+    registry = ac.PermissionRegistry()
+    registry.register(
+        ac.MOCK_TOOLS["charge"],
+        lambda p: (_ for _ in ()).throw(RuntimeError("boom")),
+    )
+    granted = registry.grant("charge", granted_by="operator", reason="test")
+    assert granted == ac.ToolPermission(
+        tool="charge", allowed=True, granted_by="operator", reason="test"
+    )
+    assert registry.permission("charge").allowed is True
+    with pytest.raises(RuntimeError, match="boom"):
+        registry.execute("charge", {"order_id": "ORD-ERR", "amount_paise": 100})
+    assert registry.denials[-1]["reason"] == "handler_error"
+    revoked = registry.revoke("charge", granted_by="operator", reason="done")
+    assert revoked.allowed is False
+    assert registry.permission("charge").allowed is False
+    with pytest.raises(ac.ToolPermissionDenied):
+        registry.execute("charge", {"order_id": "ORD-ERR", "amount_paise": 100})

@@ -4433,13 +4433,19 @@ def run_episode_trial(
                 raw_faults, (str, bytes)
             ):
                 raise ValueError("fault_scenario.faults must be a sequence")
+            parsed_faults: list[FaultSpec] = []
+            for fault in raw_faults:
+                if isinstance(fault, FaultSpec):
+                    parsed_faults.append(fault)
+                elif isinstance(fault, Mapping):
+                    parsed_faults.append(FaultSpec(**fault))
+                else:
+                    raise ValueError(
+                        "fault_scenario.faults entries must be FaultSpec or mapping"
+                    )
             fault_scenario = FaultScenario(
                 name=str(raw_scenario.get("name", "dashboard-scenario")),
-                faults=tuple(
-                    fault if isinstance(fault, FaultSpec) else FaultSpec(**fault)
-                    for fault in raw_faults
-                    if isinstance(fault, (FaultSpec, Mapping))
-                ),
+                faults=tuple(parsed_faults),
                 seed=seed,
                 description=str(raw_scenario.get("description", "")),
                 expected_behavior=str(raw_scenario.get("expected_behavior", "")),
@@ -4576,17 +4582,26 @@ def compare_agent_versions(
     task: Mapping[str, Any],
     adapters: Sequence[AgentAdapter],
     k: int = 3,
+    *,
+    permitted_tools: Sequence[str] | None = None,
+    limits: ExecutionLimits | None = None,
 ) -> dict[str, Any]:
     """Run ``k`` trials per adapter and report per-adapter verdict counts.
 
     Used to compare different agent versions (or adapter implementations) on the
-    same task under the same seeds.
+    same task under the same seeds and shared tool-permission/limit context.
     """
 
     result: dict[str, Any] = {}
     for adapter in adapters:
         validated = _validate_agent_adapter(adapter)
-        outcomes = run_k_trials(task, k=k, adapter=validated)
+        outcomes = run_k_trials(
+            task,
+            k=k,
+            adapter=validated,
+            permitted_tools=permitted_tools,
+            limits=limits,
+        )
         counts: dict[str, int] = {}
         for outcome in outcomes:
             key = str(outcome.verdict)
