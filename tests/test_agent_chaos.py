@@ -3068,6 +3068,66 @@ def test_replay_record_includes_fault_scenario_and_replays() -> None:
     assert replayed.correlation_id == original.correlation_id
 
 
+def test_replay_record_preserves_permission_and_limit_context() -> None:
+    task = {
+        "task_id": "REPLAY-CONTEXT",
+        "fault": "rate_limit_429",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-RC", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    limits = ac.ExecutionLimits(timeout_s=12.0, cpu_s=4.0, memory_mb=128.0)
+    original = ac.run_episode(
+        task,
+        seed=5,
+        run_id="replay-context",
+        permitted_tools=["search"],
+        limits=limits,
+    )
+    record = ac.build_replay_record(task, original)
+    roundtripped = json.loads(json.dumps(record))
+    assert roundtripped["adapter"] == "pilot"
+    assert roundtripped["adapter_kind"] == "builtin"
+    assert roundtripped["permitted_tools"] == ["search"]
+    assert roundtripped["limits"] == {"timeout_s": 12.0, "cpu_s": 4.0, "memory_mb": 128.0}
+    replayed = ac.replay_episode(roundtripped)
+
+    def strip(entries):
+        return [{k: v for k, v in e.items() if k != "elapsed_ms"} for e in entries]
+
+    assert strip(replayed.proxy_audit) == strip(original.proxy_audit)
+    assert replayed.proxy_audit[0]["status_code"] == 403
+    assert (
+        replayed.model_output["permission_denials"]
+        == original.model_output["permission_denials"]
+    )
+    assert replayed.model_output["resource_usage"]["limits"] == limits.to_dict()
+
+
+def test_replay_custom_adapter_requires_matching_adapter() -> None:
+    task = {
+        "task_id": "REPLAY-CUSTOM",
+        "fault": "rate_limit",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-REPLAY-CUSTOM", "amount_paise": 100},
+        "expected_effect": "mutate",
+        "agent_policy": "correct",
+    }
+    adapter = _CustomChargeAdapter()
+    original = ac.run_episode(task, adapter=adapter, run_id="replay-custom")
+    record = json.loads(json.dumps(ac.build_replay_record(task, original)))
+    assert record["adapter"] == "custom-offline"
+    assert record["adapter_kind"] == "custom"
+    with pytest.raises(ValueError, match="custom adapter"):
+        ac.replay_episode(record)
+    with pytest.raises(ValueError, match="adapter name"):
+        ac.replay_episode(record, adapter=ac.PilotAgentAdapter())
+    replayed = ac.replay_episode(record, adapter=adapter)
+    assert replayed.model_output["adapter"] == "custom-offline"
+    assert replayed.proxy_audit[0]["status_code"] == 429
+
+
 # ---------------------------------------------------------------------------
 # AC-08: Verdict integrity, measurable completion, evidence separation
 # ---------------------------------------------------------------------------

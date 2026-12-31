@@ -3205,6 +3205,16 @@ class MockAgentAdapter:
         }
 
 
+def _adapter_kind(adapter: AgentAdapter) -> str:
+    """Return whether an adapter is one of the built-in offline adapters."""
+
+    return (
+        "builtin"
+        if isinstance(adapter, (PilotAgentAdapter, MockAgentAdapter))
+        else "custom"
+    )
+
+
 def _validate_agent_adapter(adapter: Any) -> AgentAdapter:
     """Validate the public adapter protocol at the execution boundary."""
 
@@ -3269,6 +3279,7 @@ def run_episode(
     else:
         resolved_adapter = create_agent_adapter(adapter_name)
     resolved_adapter_name = resolved_adapter.name
+    resolved_adapter_kind = _adapter_kind(resolved_adapter)
     fault = str(task.get("fault") or task.get("injected_fault") or "")
     resolved_policy = policy if policy is not None else task.get("agent_policy", "correct")
     if isinstance(resolved_adapter, (PilotAgentAdapter, MockAgentAdapter)):
@@ -3317,6 +3328,9 @@ def run_episode(
         permission_registry = PermissionRegistry()
         allowed_tools = (
             set(handlers) if permitted_tools is None else set(permitted_tools)
+        )
+        recorded_permitted_tools = (
+            None if permitted_tools is None else sorted(allowed_tools)
         )
         unknown_permissions = allowed_tools - set(handlers)
         if unknown_permissions:
@@ -3377,6 +3391,8 @@ def run_episode(
             {
                 "task_id": task_id,
                 "adapter": resolved_adapter_name,
+                "adapter_kind": resolved_adapter_kind,
+                "permitted_tools": recorded_permitted_tools,
                 "injected_fault": fault,
                 "run_id": run_id,
                 "correlation_id": correlation_id,
@@ -3536,6 +3552,35 @@ def build_replay_record(
     if seed is None:
         seed = output.get("seed")
 
+    raw_adapter = output.get("adapter")
+    adapter_name = (
+        raw_adapter
+        if isinstance(raw_adapter, str) and raw_adapter.strip()
+        else "pilot"
+    )
+    raw_adapter_kind = output.get("adapter_kind")
+    if raw_adapter_kind in {"builtin", "custom"}:
+        adapter_kind = raw_adapter_kind
+    else:
+        adapter_kind = "builtin" if adapter_name in {"pilot", "mock"} else "custom"
+    raw_permitted = output.get("permitted_tools")
+    permitted_tools: list[str] | None = None
+    if isinstance(raw_permitted, Sequence) and not isinstance(
+        raw_permitted, (str, bytes)
+    ):
+        permitted_tools = sorted(
+            item for item in raw_permitted if isinstance(item, str)
+        )
+    raw_resource_usage = output.get("resource_usage")
+    raw_limits = (
+        raw_resource_usage.get("limits")
+        if isinstance(raw_resource_usage, Mapping)
+        else None
+    )
+    limits_record: dict[str, Any] | None = None
+    if isinstance(raw_limits, Mapping):
+        limits_record = json.loads(json.dumps(dict(raw_limits), default=str))
+
     plan: list[dict[str, Any]] = []
     scenario_data: dict[str, Any] | None = None
     if fault_scenario is not None:
@@ -3590,22 +3635,98 @@ def build_replay_record(
         "seed": seed,
         "run_id": run_id,
         "correlation_id": correlation_id,
+        "adapter": adapter_name,
+        "adapter_kind": adapter_kind,
+        "permitted_tools": permitted_tools,
+        "limits": limits_record,
     }
     if scenario_data is not None:
         record["fault_scenario"] = scenario_data
     return record
 
 
-def replay_episode(record: Mapping[str, Any]) -> EpisodeResult:
+def _parse_replay_permitted_tools(raw: Any) -> list[str] | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Sequence) or isinstance(raw, (str, bytes)):
+        raise ValueError("replay permitted_tools must be a sequence of strings or null")
+    tools: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(
+                "replay permitted_tools must contain non-empty strings"
+            )
+        tools.append(item)
+    return tools
+
+
+def _parse_replay_limits(raw: Any) -> ExecutionLimits | None:
+    if raw is None:
+        return None
+    if not isinstance(raw, Mapping):
+        raise ValueError("replay limits must be a mapping or null")
+    allowed = {"timeout_s", "cpu_s", "memory_mb"}
+    unknown = set(raw) - allowed
+    if unknown:
+        raise ValueError(
+            "unknown replay limit field(s): " + ", ".join(sorted(map(str, unknown)))
+        )
+    try:
+        return ExecutionLimits(**dict(raw))
+    except TypeError as exc:
+        raise ValueError(f"invalid replay limits: {exc}") from exc
+
+
+def replay_episode(
+    record: Mapping[str, Any], *, adapter: AgentAdapter | None = None
+) -> EpisodeResult:
     """Replay a deterministic episode from a previously saved record.
 
     The record carries the original ``task`` and may carry ``fault_scenario``
     (a :class:`FaultScenario` or a plain mapping), ``fault_plan``, ``seed``,
-    ``run_id``, and ``correlation_id``. Replaying the same configuration
+    ``run_id``, ``correlation_id``, ``adapter``, ``adapter_kind``,
+    ``permitted_tools``, and ``limits``. Replaying the same configuration
     reproduces the same proxy audit (apart from per-call ``elapsed_ms``).
+    Custom adapters require an explicit ``adapter`` whose name matches the
+    record; built-in adapters are reconstructed by name.
     """
 
     task = record["task"]
+    raw_adapter = record.get("adapter", "pilot")
+    if raw_adapter is None:
+        raw_adapter = "pilot"
+    if not isinstance(raw_adapter, str) or not raw_adapter.strip():
+        raise ValueError("replay adapter must be a non-empty string")
+    adapter_name = raw_adapter
+    raw_adapter_kind = record.get("adapter_kind")
+    if raw_adapter_kind is None:
+        adapter_kind = "builtin" if adapter_name in {"pilot", "mock"} else "custom"
+    elif raw_adapter_kind in {"builtin", "custom"}:
+        adapter_kind = raw_adapter_kind
+    else:
+        raise ValueError(f"invalid replay adapter_kind: {raw_adapter_kind!r}")
+
+    if adapter is not None:
+        resolved_adapter = _validate_agent_adapter(adapter)
+        if resolved_adapter.name != adapter_name:
+            raise ValueError(
+                f"adapter name mismatch: record expects {adapter_name!r}, "
+                f"got {resolved_adapter.name!r}"
+            )
+        if _adapter_kind(resolved_adapter) != adapter_kind:
+            raise ValueError(
+                f"adapter kind mismatch: record expects {adapter_kind!r}, "
+                f"got {_adapter_kind(resolved_adapter)!r}"
+            )
+    elif adapter_kind == "custom":
+        raise ValueError(
+            f"custom adapter {adapter_name!r} requires an explicit adapter argument"
+        )
+    else:
+        resolved_adapter = create_agent_adapter(adapter_name)
+
+    permitted_tools = _parse_replay_permitted_tools(record.get("permitted_tools"))
+    limits = _parse_replay_limits(record.get("limits"))
     fault_scenario: FaultScenario | None = None
     raw_scenario = record.get("fault_scenario")
     if isinstance(raw_scenario, FaultScenario):
@@ -3641,6 +3762,10 @@ def replay_episode(record: Mapping[str, Any]) -> EpisodeResult:
         seed=record.get("seed"),
         run_id=record.get("run_id"),
         correlation_id=record.get("correlation_id"),
+        adapter=resolved_adapter,
+        adapter_name=adapter_name,
+        permitted_tools=permitted_tools,
+        limits=limits,
     )
 
 
