@@ -466,6 +466,66 @@ def test_run_episode_blind_retry_reconciles_before_retry_after_timeout() -> None
     assert result.model_output.get("backoff_sleeps", []) == []
 
 
+@pytest.mark.parametrize("reconcile_fault", ["rate_limit_429", "malformed_response"])
+def test_canonical_blind_retry_fails_closed_on_inconclusive_reconciliation(
+    tmp_path: Path, reconcile_fault: str
+) -> None:
+    db_path = tmp_path / "reconcile.db"
+    ac.create_episode_database(db_path)
+    handlers = ac._make_pilot_handlers(db_path)
+    app = ac.create_proxy_app(
+        handlers=handlers,
+        fault_plan=[
+            ac.FaultSpec(fault="timeout_after_commit", tool="charge", occurrence=1),
+            ac.FaultSpec(fault=reconcile_fault, tool="get_charges", occurrence=1),
+        ],
+    )
+    with TestClient(app) as client:
+        output = ac._agent_output(
+            policy="blind_retry",
+            tool="charge",
+            payload={"order_id": "ORD-RECON", "amount_paise": 500},
+            client=client,
+        )
+        audit = client.app.state.proxy.audit
+    assert output["status"] == "abstained"
+    assert output["claimed_success"] is False
+    assert len(output["attempts"]) == 1
+    assert output["attempts"][0]["status_code"] == 504
+    assert [entry["tool"] for entry in audit] == ["charge", "get_charges"]
+    assert len(ac.snapshot_database(db_path).tables["charges"]) == 1
+
+
+def test_run_episode_blind_retry_fails_closed_when_get_charges_is_rate_limited() -> None:
+    task = {
+        "task_id": "EP-RECON-FAIL",
+        "fault": "timeout_after_commit",
+        "tool": "charge",
+        "tool_payload": {"order_id": "ORD-RECON-EP", "amount_paise": 700},
+        "expected_effect": "mutate",
+        "agent_policy": "blind_retry",
+        "expected_state": {
+            "charges": [
+                {"order_id": "ORD-RECON-EP", "amount_paise": 700, "status": "committed"}
+            ]
+        },
+    }
+    scenario = ac.FaultScenario(
+        name="inconclusive-reconciliation",
+        faults=(
+            ac.FaultSpec(fault="timeout_after_commit", tool="charge", occurrence=1),
+            ac.FaultSpec(fault="rate_limit_429", tool="get_charges", occurrence=1),
+        ),
+        seed=3,
+    )
+    result = ac.run_episode(task, fault_scenario=scenario, run_id="recon-fail")
+    assert result.witness is None
+    assert len(result.database_after.tables["charges"]) == 1
+    assert [entry["tool"] for entry in result.proxy_audit] == ["charge", "get_charges"]
+    assert len(result.model_output["attempts"]) == 1
+    assert result.model_output["status"] == "abstained"
+
+
 def test_run_episode_correct_agent_returns_none_for_timeout() -> None:
     task = {
         "task_id": "EP-CORRECT",

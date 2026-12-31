@@ -3014,17 +3014,29 @@ def _agent_output(
             # idempotent and the retry must be skipped to avoid a double charge.
             if tool == "charge" and last["status_code"] == 504:
                 reconcile = _call_tool(client, "get_charges", {})
-                if reconcile.get("status_code") == 200:
-                    response = reconcile.get("response", {})
-                    if not isinstance(response, Mapping):
-                        response = {}
-                    charges = response.get("charges", [])
-                    order_id = payload.get("order_id")
-                    if order_id is not None and any(
-                        c.get("order_id") == order_id for c in charges
-                    ):
-                        # Idempotent: charge already committed, do not retry.
-                        break
+                response = reconcile.get("response")
+                order_id = payload.get("order_id") if isinstance(payload, Mapping) else None
+                valid_reconciliation = (
+                    reconcile.get("status_code") == 200
+                    and reconcile.get("valid_json") is True
+                    and isinstance(response, Mapping)
+                    and response.get("ok") is True
+                    and isinstance(order_id, str)
+                    and bool(order_id.strip())
+                    and isinstance(response.get("charges"), Sequence)
+                    and not isinstance(response.get("charges"), (str, bytes))
+                )
+                if not valid_reconciliation:
+                    # Inconclusive reconciliation: fail closed rather than
+                    # risking a duplicate mutating charge.
+                    break
+                charges = response["charges"]
+                if any(
+                    isinstance(c, Mapping) and c.get("order_id") == order_id
+                    for c in charges
+                ):
+                    # Idempotent: charge already committed, do not retry.
+                    break
 
             _do_backoff(BACKOFF_BASE_S * (2 ** retry_index))
             retry_index += 1
