@@ -629,8 +629,18 @@ def _render_agent_chaos() -> None:
                 f"Trial {index + 1} execution trace", expanded=(index == 0)
             ):
                 output = episode.model_output
+                duration = output.get("duration_ms")
+                duration_text = (
+                    f"{duration:.2f}"
+                    if isinstance(duration, (int, float))
+                    and not isinstance(duration, bool)
+                    else "-"
+                )
                 st.caption(
-                    f"run_id: {output.get('run_id', '-')} | seed: {output.get('seed', '-')} | "
+                    f"run_id: {output.get('run_id', '-')} | "
+                    f"correlation_id: {output.get('correlation_id', '-')} | "
+                    f"seed: {output.get('seed', '-')} | "
+                    f"duration_ms: {duration_text} | "
                     f"status: {output.get('status', '-')} | adapter: {adapter_used} | "
                     f"permitted tools: {', '.join(granted_tools)}"
                 )
@@ -650,23 +660,94 @@ def _render_agent_chaos() -> None:
                 st.dataframe(trace_rows, hide_index=True, use_container_width=True)
                 if episode.trace_truncated:
                     st.warning("Older trace entries were dropped at the configured size limit.")
+                verdict_assessment = output.get("verdict_assessment")
+                if isinstance(verdict_assessment, dict):
+                    st.write("**Verdict integrity**")
+                    gaps_text = ", ".join(
+                        str(gap) for gap in verdict_assessment.get("evidence_gaps", [])
+                    ) or "none"
+                    st.caption(
+                        f"category: {verdict_assessment.get('category', '-')} | "
+                        "completion: "
+                        f"{verdict_assessment.get('completion_status', '-')} | "
+                        f"evidence gaps: {gaps_text}"
+                    )
+                    criteria_rows = [
+                        {
+                            "criterion": criterion.get("name"),
+                            "passed": criterion.get("passed"),
+                            "definition": criterion.get("definition"),
+                            "evidence_kind": criterion.get("evidence_kind"),
+                        }
+                        for criterion in verdict_assessment.get("criteria", [])
+                        if isinstance(criterion, dict)
+                    ]
+                    if criteria_rows:
+                        st.dataframe(criteria_rows, hide_index=True, use_container_width=True)
+                    try:
+                        st.json(
+                            core.masked_mapping(
+                                {
+                                    "observed_evidence": verdict_assessment.get(
+                                        "observed_evidence", {}
+                                    ),
+                                    "heuristic_conclusions": verdict_assessment.get(
+                                        "heuristic_conclusions", {}
+                                    ),
+                                }
+                            )
+                        )
+                    except PIISaltError:
+                        _show_salt_error()
                 st.write("**Recovery behaviour**")
-                st.json(
-                    {
-                        "attempt_count": len(output.get("attempts", [])),
-                        "backoff_sleeps": output.get("backoff_sleeps", []),
-                        "permission_denials": output.get("permission_denials", []),
-                    }
-                )
+                assessment = output.get("recovery_assessment")
+                if isinstance(assessment, dict):
+                    st.json(
+                        {
+                            "error_recognized": assessment.get("error_recognized"),
+                            "within_retry_limit": assessment.get("within_retry_limit"),
+                            "retry_count": assessment.get("retry_count"),
+                            "retry_loop": assessment.get("retry_loop"),
+                            "backoff_valid": assessment.get("backoff_valid"),
+                            "backoff_delays": assessment.get("backoff_delays", []),
+                            "duplicate_actions": assessment.get("duplicate_actions", []),
+                            "recovered": assessment.get("recovered"),
+                            "task_completed": assessment.get("task_completed"),
+                            "stopped_safely": assessment.get("stopped_safely"),
+                            "violations": assessment.get("violations", []),
+                            "permission_denials": output.get("permission_denials", []),
+                        }
+                    )
+                else:
+                    st.json(
+                        {
+                            "attempt_count": len(output.get("attempts", [])),
+                            "backoff_sleeps": output.get("backoff_sleeps", []),
+                            "permission_denials": output.get("permission_denials", []),
+                        }
+                    )
                 state = episode.state_verification
                 if state is not None:
                     st.write(f"Final state consistent: **{state.consistent}**")
                     st.write(f"Operation incomplete: **{state.incomplete}**")
+                    st.write(f"Partial completion: **{state.partial}**")
                     st.write("Unexpected side effects:")
                     try:
                         st.json(core.masked_sequence(state.side_effects))
                     except PIISaltError:
                         _show_salt_error()
+                    if state.side_effect_details:
+                        st.write("Side effect details:")
+                        try:
+                            st.json(
+                                core.masked_mapping(
+                                    {
+                                        "details": list(state.side_effect_details)
+                                    }
+                                )
+                            )
+                        except PIISaltError:
+                            _show_salt_error()
                     st.dataframe(
                         [
                             {
@@ -690,20 +771,30 @@ def _render_agent_chaos() -> None:
                         }
                     )
                 try:
+                    replay_record = agent_chaos.build_replay_record(task, episode)
                     export_data = core.masked_mapping(
                         {
                             "bundle": bundle.model_dump(mode="json"),
                             "run_id": output.get("run_id"),
+                            "correlation_id": output.get("correlation_id"),
                             "seed": output.get("seed"),
+                            "duration_ms": output.get("duration_ms"),
+                            "resource_usage": output.get("resource_usage"),
                             "adapter": adapter_used,
                             "permitted_tools": granted_tools,
                             "trace": episode.proxy_audit,
                             "trace_truncated": episode.trace_truncated,
+                            "trace_dropped": episode.trace_dropped,
+                            "fault_plan": output.get("fault_plan", []),
+                            "replay_record": replay_record,
                             "database_before_hash": episode.database_before.hash,
                             "database_after_hash": episode.database_after.hash,
                             "state_verification": state.to_dict() if state else None,
+                            "recovery_assessment": output.get("recovery_assessment"),
+                            "verdict_assessment": output.get("verdict_assessment"),
                         }
                     )
+                    masked_replay_record = core.masked_mapping(replay_record)
                 except PIISaltError:
                     _show_salt_error()
                 else:
@@ -715,6 +806,15 @@ def _render_agent_chaos() -> None:
                         file_name=f"agent_chaos_trial_{index + 1}.json",
                         mime="application/json",
                         key=f"agent_export_{index}",
+                    )
+                    st.download_button(
+                        f"Export trial {index + 1} replay record",
+                        data=json.dumps(
+                            masked_replay_record, indent=2, ensure_ascii=False
+                        ),
+                        file_name=f"agent_chaos_trial_{index + 1}_replay.json",
+                        mime="application/json",
+                        key=f"agent_replay_export_{index}",
                     )
 
 
