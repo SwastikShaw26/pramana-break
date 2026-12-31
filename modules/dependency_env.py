@@ -108,7 +108,8 @@ def parse_requirements_txt(path: Path) -> list[dict[str, str]]:
             line = line[3:].strip()
         # Parse name[extras]==version;marker
         # Simple regex for common cases
-        match = re.match(r"^([A-Za-z0-9_.-]+)(\[[^\]]+\])?\s*([=!<>~]=?)\s*([^;#\s]+)?(?:;([^#\s]+))?", line)
+        pattern = r"^([A-Za-z0-9_.-]+)(\[[^\]]+\])?\s*([=!<>~]=?)\s*([^;#\s]+)?(?:;([^#\s]+))?"
+        match = re.match(pattern, line)
         if match:
             name, extras, op, version, marker = match.groups()
             deps.append({
@@ -119,7 +120,11 @@ def parse_requirements_txt(path: Path) -> list[dict[str, str]]:
             })
         else:
             # Fallback for complex lines
-            name = line.split("==")[0].split(">=")[0].split("<=")[0].split("~=")[0].split("!=")[0].strip()
+            ops = ["==", ">=", "<=", "~=", "!="]
+            name = line
+            for op in ops:
+                name = name.split(op)[0]
+            name = name.strip()
             deps.append({
                 "name": name.lower(),
                 "version_spec": "",
@@ -202,7 +207,7 @@ def parse_pipfile_lock(path: Path) -> dict[str, list[dict[str, str]]]:
         for name, info in data.get(section, {}).items():
             dep = {"name": name.lower()}
             if "version" in info:
-                dep["version"] = info["version"].lstrip("==")
+                dep["version"] = info["version"].removeprefix("==")
             if "ref" in info:
                 dep["ref"] = info["ref"]
             if "hashes" in info:
@@ -409,26 +414,45 @@ def validate_manifests(workspace_root: Path) -> list[dict[str, str]]:
         issues.append({
             "severity": "warning",
             "code": "CONFLICTING_JS_MANAGERS",
-            "message": f"Multiple JavaScript dependency managers detected: {', '.join(js_managers)}",
+            "message": (
+                f"Multiple JavaScript dependency managers detected: "
+                f"{', '.join(js_managers)}"
+            ),
         })
 
     # Check for missing lockfiles when manifest exists
     py_manifests = [m[0] for m in manifests.get("python", [])]
     if ManifestType.PY_PYPROJECT_TOML in py_manifests:
-        if ManifestType.PY_POETRY_LOCK not in py_manifests and ManifestType.PY_PIPFILE_LOCK not in py_manifests and ManifestType.PY_REQUIREMENTS_TXT not in py_manifests:
+        has_lockfile = (
+            ManifestType.PY_POETRY_LOCK in py_manifests
+            or ManifestType.PY_PIPFILE_LOCK in py_manifests
+            or ManifestType.PY_REQUIREMENTS_TXT in py_manifests
+        )
+        if not has_lockfile:
             issues.append({
                 "severity": "info",
                 "code": "MISSING_LOCKFILE",
-                "message": "pyproject.toml found but no lockfile (poetry.lock, Pipfile.lock, or requirements.txt)",
+                "message": (
+                    "pyproject.toml found but no lockfile "
+                    "(poetry.lock, Pipfile.lock, or requirements.txt)"
+                ),
             })
 
     js_manifests = [m[0] for m in manifests.get("javascript", [])]
     if ManifestType.JS_PACKAGE_JSON in js_manifests:
-        if ManifestType.JS_PACKAGE_LOCK_JSON not in js_manifests and ManifestType.JS_YARN_LOCK not in js_manifests and ManifestType.JS_PNPM_LOCK not in js_manifests:
+        has_js_lockfile = (
+            ManifestType.JS_PACKAGE_LOCK_JSON in js_manifests
+            or ManifestType.JS_YARN_LOCK in js_manifests
+            or ManifestType.JS_PNPM_LOCK in js_manifests
+        )
+        if not has_js_lockfile:
             issues.append({
                 "severity": "info",
                 "code": "MISSING_LOCKFILE",
-                "message": "package.json found but no lockfile (package-lock.json, yarn.lock, or pnpm-lock.yaml)",
+                "message": (
+                    "package.json found but no lockfile "
+                    "(package-lock.json, yarn.lock, or pnpm-lock.yaml)"
+                ),
             })
 
     return issues

@@ -217,8 +217,14 @@ def build_sample_bundles(private_key: Ed25519PrivateKey) -> None:
                             "current_section": "318(4)",
                             "current_act": "Bharatiya Nyaya Sanhita, 2023 (Act No. 45 of 2023)",
                             "effective_date": "2024-07-01",
-                            "source_note": "Gazette of India, Act No. 45 of 2023 (effective 2024-07-01).",
-                            "offence_or_subject": "Cheating and dishonestly inducing delivery of property",
+                            "source_note": (
+                                "Gazette of India, Act No. 45 of 2023 "
+                                "(effective 2024-07-01)."
+                            ),
+                            "offence_or_subject": (
+                                "Cheating and dishonestly inducing "
+                                "delivery of property"
+                            ),
                             "raw_match": "IPC Section 420",
                             "excerpt": "Under IPC Section 420, cheating is punishable.",
                         }
