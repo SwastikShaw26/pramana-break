@@ -48,31 +48,46 @@ _SAMPLE_SARIF = {
                             "id": "py/sql-injection",
                             "name": "SQL Injection",
                             "shortDescription": {"text": "Query built from user input"},
-                            "properties": {"security-severity": "8.8", "tags": ["security", "external/cwe/cwe-089"]},
+                            "properties": {
+                                "security-severity": "8.8",
+                                "tags": ["security", "external/cwe/cwe-089"],
+                            },
                         },
                         {
                             "id": "py/command-line-injection",
                             "name": "Command Injection",
                             "shortDescription": {"text": "Command built from user input"},
-                            "properties": {"security-severity": "9.5", "tags": ["security", "external/cwe/cwe-078"]},
+                            "properties": {
+                                "security-severity": "9.5",
+                                "tags": ["security", "external/cwe/cwe-078"],
+                            },
                         },
                         {
                             "id": "py/path-injection",
                             "name": "Path Traversal",
                             "shortDescription": {"text": "Path built from user input"},
-                            "properties": {"security-severity": "7.5", "tags": ["security", "external/cwe/cwe-022"]},
+                            "properties": {
+                                "security-severity": "7.5",
+                                "tags": ["security", "external/cwe/cwe-022"],
+                            },
                         },
                         {
                             "id": "py/unsafe-deserialization",
                             "name": "Unsafe Deserialization",
                             "shortDescription": {"text": "Untrusted deserialization"},
-                            "properties": {"security-severity": "8.0", "tags": ["security", "external/cwe/cwe-502"]},
+                            "properties": {
+                                "security-severity": "8.0",
+                                "tags": ["security", "external/cwe/cwe-502"],
+                            },
                         },
                         {
                             "id": "py/hardcoded-credentials",
                             "name": "Hardcoded Credentials",
                             "shortDescription": {"text": "Secret in source code"},
-                            "properties": {"security-severity": "6.5", "tags": ["security", "external/cwe/cwe-798"]},
+                            "properties": {
+                                "security-severity": "6.5",
+                                "tags": ["security", "external/cwe/cwe-798"],
+                            },
                         },
                         {
                             "id": "py/unused-import",
@@ -167,7 +182,10 @@ _SAMPLE_SARIF = {
                             "id": "js/sql-injection",
                             "name": "JS SQL Injection",
                             "shortDescription": {"text": "JS query from user input"},
-                            "properties": {"security-severity": "9.0", "tags": ["security", "external/cwe/cwe-089"]},
+                            "properties": {
+                                "security-severity": "9.0",
+                                "tags": ["security", "external/cwe/cwe-089"],
+                            },
                         }
                     ]
                 }
@@ -332,7 +350,9 @@ class TestVulnerableFixtures:
     def test_javascript_security_finding_returned(self) -> None:
         """JavaScript code with security issues should return a finding."""
         runner = self._make_fake_runner(_SAMPLE_SARIF)
-        evidence = cw.check_codeql(JS_SQL_INJECTION, filename="src/app.js", language="javascript", runner=runner)
+        evidence = cw.check_codeql(
+            JS_SQL_INJECTION, filename="src/app.js", language="javascript", runner=runner
+        )
         assert evidence is not None
         assert evidence.witness_type == "CODEQL_TAINT_FINDING"
         assert evidence.deterministic_tier == 2
@@ -391,7 +411,9 @@ class TestUnsupportedLanguages:
             return subprocess.CompletedProcess(args, 0, stdout="{}", stderr="")
 
         with pytest.raises(ValueError, match="unsupported CodeQL language"):
-            cw.check_codeql("fn main() {}", filename="target.rs", language="rust", runner=dummy_runner)
+            cw.check_codeql(
+                "fn main() {}", filename="target.rs", language="rust", runner=dummy_runner
+            )
 
     def test_language_inference_from_filename(self) -> None:
         """Language should be inferred from filename when not specified."""
@@ -417,7 +439,10 @@ class TestPathNormalization:
         assert cw._validate_relative_filename("src/app.py") == "src/app.py"
         assert cw._validate_relative_filename("nested/deep/file.py") == "nested/deep/file.py"
         assert cw._validate_relative_filename("file-with-dashes.py") == "file-with-dashes.py"
-        assert cw._validate_relative_filename("file_with_underscores.py") == "file_with_underscores.py"
+        assert (
+            cw._validate_relative_filename("file_with_underscores.py")
+            == "file_with_underscores.py"
+        )
 
     def test_validate_relative_filename_rejects_absolute(self) -> None:
         """Absolute paths should be rejected."""
@@ -759,12 +784,17 @@ class TestScannerFailures:
 
     def test_missing_image_raises_codeql_unavailable(self) -> None:
         """Missing Docker image should raise CodeQLUnavailableError."""
-        def missing_image(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def missing_image(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             return subprocess.CompletedProcess(
-                argv, 125, stdout="", stderr="Unable to find image 'pramana-codeql-sandbox:latest' locally"
+                argv,
+                125,
+                stdout="",
+                stderr="Unable to find image 'pramana-codeql-sandbox:latest' locally",
             )
 
         with pytest.raises(cw.CodeQLUnavailableError) as exc_info:
@@ -790,7 +820,9 @@ class TestScannerFailures:
 
     def test_invalid_sarif_raises_codeql_execution_error(self) -> None:
         """Invalid SARIF output should raise CodeQLExecutionError."""
-        def invalid_sarif(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def invalid_sarif(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
@@ -803,7 +835,9 @@ class TestScannerFailures:
 
     def test_missing_runs_raises_codeql_execution_error(self) -> None:
         """SARIF without runs should raise CodeQLExecutionError."""
-        def missing_runs(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def missing_runs(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
@@ -818,7 +852,9 @@ class TestScannerFailures:
 
     def test_cleanup_failure_raises_codeql_execution_error(self) -> None:
         """Container cleanup failure should raise CodeQLExecutionError."""
-        def cleanup_fails(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def cleanup_fails(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(
@@ -864,7 +900,9 @@ class TestStaticVsRuntime:
 
     def test_runtime_failure_produces_diagnostic_not_finding(self) -> None:
         """Runtime failures should produce diagnostics, not security findings."""
-        def runtime_failure(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def runtime_failure(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
@@ -891,7 +929,9 @@ class TestStaticVsRuntime:
             trial_index=0,
             seed=0,
             codeql_runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="{}", stderr=""),
-            subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="1 passed", stderr=""),
+            subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(
+                a, 0, stdout="1 passed", stderr=""
+            ),
             now=FIXED_NOW,
         )
         # Should be HUMAN_REVIEW_REQUIRED with diagnostic
@@ -927,7 +967,9 @@ class TestNoUnsupportedVerified:
             trial_index=0,
             seed=0,
             codeql_runner=missing_docker,
-            subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="1 passed", stderr=""),
+            subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(
+                a, 0, stdout="1 passed", stderr=""
+            ),
             now=FIXED_NOW,
         )
         assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
@@ -950,7 +992,9 @@ class TestNoUnsupportedVerified:
             trial_index=0,
             seed=0,
             codeql_runner=timeout_runner,
-            subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="1 passed", stderr=""),
+            subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(
+                a, 0, stdout="1 passed", stderr=""
+            ),
             now=FIXED_NOW,
         )
         assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
@@ -958,7 +1002,9 @@ class TestNoUnsupportedVerified:
 
     def test_codeql_invalid_sarif_prevents_verified(self) -> None:
         """Invalid SARIF should prevent VERDICT.VERIFIED."""
-        def invalid_sarif(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def invalid_sarif(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
@@ -976,7 +1022,9 @@ class TestNoUnsupportedVerified:
             trial_index=0,
             seed=0,
             codeql_runner=invalid_sarif,
-            subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="1 passed", stderr=""),
+            subprocess_runner=lambda *a, **k: subprocess.CompletedProcess(
+                a, 0, stdout="1 passed", stderr=""
+            ),
             now=FIXED_NOW,
         )
         assert outcome.verdict is Verdict.HUMAN_REVIEW_REQUIRED
@@ -995,7 +1043,10 @@ class TestNoUnsupportedVerified:
             )
 
         def handler(request):
-            return httpx.Response(200, json={"releases": {"1.0": [{"upload_time_iso_8601": "2020-01-01T00:00:00Z"}]}})
+            return httpx.Response(
+                200,
+                json={"releases": {"1.0": [{"upload_time_iso_8601": "2020-01-01T00:00:00Z"}]}},
+            )
 
         with _client(handler) as client:
             task = {
@@ -1138,7 +1189,9 @@ class TestCodeQLIntegration:
         codeql_falsified = False
         pbt_called = False
         
-        def codeql_runner(args: Sequence[str], *, timeout: float) -> subprocess.CompletedProcess[str]:
+        def codeql_runner(
+            args: Sequence[str], *, timeout: float
+        ) -> subprocess.CompletedProcess[str]:
             nonlocal codeql_falsified
             argv = list(args)
             if argv[:2] == ["docker", "rm"]:
