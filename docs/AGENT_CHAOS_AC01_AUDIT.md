@@ -2,15 +2,15 @@
 
 - **Owner:** Teammate / Developer 2 (Agent Chaos)
 - **Branch:** `feature/agent-chaos-upgrades`
-- **Audited commit:** `4e7d244` (clean working tree at audit time)
+- **Audited commit:** `0e8666a` (code and tests; documentation update follows)
 - **Date:** 2026-12-31
 - **Scope:** `modules/agent_chaos.py`, `tests/test_agent_chaos.py`, `tests/test_agent_proxy.py`, `tests/test_prototype_dashboard.py`, `datasets/agent_30.json`, `datasets/agent_chaos_scenarios.json`, `demo/prototype.py`, root `app.py`, `scripts/agent_chaos_smoke_test.py`, `kernel/runner.py`, `kernel/schema.py`
 
-This report re-audits the implementation after AC-02 through AC-10 were completed on
-`feature/agent-chaos-upgrades`. It supersedes the earlier AC-01 snapshot taken at
-`f09ae51` and the historical pre-upgrade baseline in
-[AGENT_CHAOS_STAGE0_AUDIT.md](AGENT_CHAOS_STAGE0_AUDIT.md). `kernel/schema.py` is
-locked and was not modified.
+This report re-audits the implementation after AC-02 through AC-10 and the
+finalization reliability work on `feature/agent-chaos-upgrades`. It supersedes the
+earlier snapshots at `4e7d244` and `f09ae51`, and the historical pre-upgrade
+baseline in [AGENT_CHAOS_STAGE0_AUDIT.md](AGENT_CHAOS_STAGE0_AUDIT.md).
+`kernel/schema.py` is locked and was not modified.
 
 ---
 
@@ -85,13 +85,16 @@ EpisodeResult {task_id, model_output, witness, database_before, database_after,
     +-- classify_runtime_error()           infrastructure/resource -> abstention
     +-- evidence_complete() / evidence_gaps()
     +-- observe_evidence() / evaluate_completion()
-    +-- evaluate_verdict()                 VERIFIED / FALSIFIED / CALIBRATED_ABSTENTION
+    +-- evaluate_verdict()                 VERIFIED / FALSIFIED /
+    |                                      CALIBRATED_ABSTENTION / HUMAN_REVIEW_REQUIRED
     v
 TrialOutcome (kernel.schema)
     |
     +-- ReproducibilityBundle via kernel.runner (HMAC PII mask, Ed25519 sign)
     +-- K-trial helpers: run_k_trials, trial_consistency, compare_agent_versions
-    +-- ExecutionTrace / build_replay_record / replay_episode
+    |   (forwarding permitted_tools and limits)
+    +-- ExecutionTrace / build_replay_record / replay_episode (adapter,
+        permitted_tools, and limits context preserved)
     +-- validation/stats_engine.py
     v
 RESULTS UI: root app.py renders traces, recovery, state checks, masked export
@@ -148,14 +151,14 @@ fault consumption or handler execution.
   for `rate_limit_429`, `service_unavailable_503`, `cutoff_json`,
   `empty_search`, `timeout_after_commit`; policies: 16 `correct`,
   11 `blind_retry`, 3 `lying`.
-- `datasets/agent_chaos_scenarios.json`: 12 scenarios across `positive`,
+- `datasets/agent_chaos_scenarios.json`: 13 scenarios across `positive`,
   `recovery`, `timeout`, `boundary`, `negative`, `human_review`,
   `reproducibility`, `adversarial`, and `rollback` groups, including an
-  infrastructure-error task (`AGENT-INFRA-01` with unknown fault `meteor`) and
-  two rollback-labelled refund tasks (`AGENT-RB-01`, `AGENT-RB-02`). Note that
-  the `human_review` scenario currently exercises infrastructure abstention,
-  and the rollback scenarios are refund-labelled rather than a full
-  seeded-charge/compensation lifecycle.
+  infrastructure-error task (`AGENT-INFRA-01` with unknown fault `meteor`),
+  two rollback-labelled refund tasks (`AGENT-RB-01`, `AGENT-RB-02`), and an
+  explicit human-review task (`AGENT-HR-01`) that routes complete evidence to
+  `HUMAN_REVIEW_REQUIRED`. Tests also exercise a seeded-charge successful
+  `refund` lifecycle and a failed-refund false-success case.
 
 ---
 
@@ -172,7 +175,8 @@ fault consumption or handler execution.
 - **Provider independence:** custom adapters can be passed to `run_episode`,
   `run_episode_trial`, `run_trial`, `run_k_trials`, `AgentChaosModule`, and
   `compare_agent_versions`. `compare_agent_versions` runs each adapter on the
-  same task and seeds, and no external provider or credential is required.
+  same task and seeds, forwards `permitted_tools` and `limits`, and requires no
+  external provider or credential.
 - **Tool registry:** `ToolSpec` + `ToolRegistry` declare tools, schemas, and
   handlers. `MOCK_TOOLS` includes `charge`, `get_charges`, `refund`, `search`;
   `create_mock_handlers` and `create_mock_registry` build offline handlers and
@@ -206,7 +210,11 @@ fault consumption or handler execution.
   actions.
 - Pilot `blind_retry` uses bounded `MAX_RETRIES = 3`, exponential backoff
   recorded as `0.5s, 1.0s, 2.0s`, and reconciles via `get_charges` before
-  retrying a `timeout_after_commit` charge.
+  retrying a `timeout_after_commit` charge. Reconciliation is fail-closed: only
+  a 200 valid-JSON mapping response with `ok: true`, a non-empty string
+  `order_id`, and a `charges` sequence permits a retry when no matching order
+  exists; non-200/malformed/inconclusive responses stop without retrying the
+  mutating charge.
 - `assess_recovery` / `RecoveryAssessment` evaluate observed attempts and audit
   entries for recovery, retry bounds, safe stop, and violations.
 - `classify_runtime_error` and `evaluate_verdict` map infrastructure/harness
@@ -228,10 +236,14 @@ fault consumption or handler execution.
   effect), incomplete/partial work, unexpected side effects, and refund
   applied/not-applied cases.
 - `check_agent` produces machine-checkable witnesses (`agent_double_charge`,
-  `agent_false_success`, `agent_refund_false_success`, infrastructure,
-  missing-evidence, permission-denied); `evaluate_verdict` maps witnesses to
-  `FALSIFIED`, absence of issues to `VERIFIED` only when evidence is complete,
-  and incomplete/infrastructure cases to `CALIBRATED_ABSTENTION`.
+  `agent_false_success`, `agent_refund_false_success`,
+  `agent_evidence_mismatch`, infrastructure, missing-evidence,
+  permission-denied); `evaluate_verdict` maps witnesses to `FALSIFIED`,
+  permission denials/missing evidence/infrastructure to
+  `CALIBRATED_ABSTENTION`, explicit `requires_human_review` tasks with complete
+  witness-free evidence to `HUMAN_REVIEW_REQUIRED`, and otherwise to
+  `VERIFIED` only when evidence is complete. Human-review routing never masks
+  falsification or missing evidence.
 
 ---
 
@@ -249,7 +261,10 @@ fault consumption or handler execution.
 - `build_execution_trace` creates an inspectable `ExecutionTrace`;
   `build_replay_record` / `replay_episode` reproduce deterministic proxy audits
   from a JSON-round-tripped record (excluding timing fields such as
-  `elapsed_ms`).
+  `elapsed_ms`). Replay records preserve `adapter`, `adapter_kind`,
+  `permitted_tools`, and `limits`; custom-adapter records require a matching
+  explicit `adapter=` argument, while legacy records default to pilot,
+  unrestricted tools, and default/environment limits.
 
 ---
 
@@ -290,27 +305,27 @@ fault consumption or handler execution.
 | Adapter plumbing | `adapter=` forwarded through episode/trial/k-trial/module/comparison APIs | `run_episode`, `run_episode_trial`, `run_trial`, `run_k_trials`, `AgentChaosModule`, `compare_agent_versions`; AC-02 tests |
 | Provider independence | No LLM provider or credential required; adapter comparison on same task/seeds | `compare_agent_versions`; AC-02 tests |
 | Fault types | 8 canonical faults + 7 AC-03 scenario names/aliases | `FAULT_NAMES`, proxy tests |
-| Fault scheduling | Per-tool, 1-based occurrence, `"*"` wildcard, optional `delay_s`, seed | `FaultSpec`, `FaultScenario`, `ProxyState.consume_fault` |
+| Fault scheduling | Per-tool, 1-based occurrence, `"*"` wildcard, optional finite non-negative `delay_s`, plan-order precedence; invalid specs rejected | `FaultSpec`, `FaultScenario`, `ProxyState.consume_fault`; validation tests |
 | Saved fault plans | JSON round-trip preserving seed, delay, schedule | `save_fault_plan`, `load_fault_plan`; tests |
-| Deterministic seeds / replay | Seeded `ProxyState`, `model_output["seed"]`, `TrialOutcome.seed`, replay record; replay currently omits adapter/permitted-tools/limits context | `ProxyState`, `build_replay_record`, `replay_episode`; tests |
+| Deterministic seeds / replay | Seeded `ProxyState`, `model_output["seed"]`, `TrialOutcome.seed`, deterministic seeded response variants; replay preserves adapter/kind/permitted-tools/limits and requires matching custom adapter | `ProxyState.variant`, `build_replay_record`, `replay_episode`; tests |
 | Tool argument validation | Schema-aware: required, types, enum/const, bounds, nested objects, arrays, additionalProperties, pattern | `_validate_type`, `validate_tool_arguments`, `validate_tool_argument_types`; AC-02 tests |
 | Tool response validation | Responses must be mappings; mutating tools require `ok: true`; invalid raises `ToolResponseError` | `validate_tool_response`, `ToolResponseError`; AC-02 tests |
 | Permission model | Deny-by-default, enforced in `PermissionRegistry.execute` and proxy; denials audited; no self-granting | `PermissionRegistry`, `execute_tool`, proxy; AC-07 tests |
 | Controlled mock tools | `charge`, `get_charges`, `refund`, `search`; offline handlers/registry | `MOCK_TOOLS`, `create_mock_handlers`, `create_mock_registry`; tests |
 | Offline testing | Module/tests/smoke/dashboard run without credentials or network | `scripts/agent_chaos_smoke_test.py`, adapter/proxy tests |
 | Proxy robustness | Rejects malformed JSON, non-object bodies, schema-invalid payloads before faults/handlers | `create_proxy_app`; AC-02 tests |
-| Retry / recovery | `is_retryable`, `detect_retry_loop`, `detect_duplicate_actions`, `assess_recovery`; bounded pilot retries + reconciliation | retry/recovery tests |
+| Retry / recovery | `is_retryable`, `detect_retry_loop`, `detect_duplicate_actions`, `assess_recovery`; bounded pilot retries + fail-closed canonical reconciliation | retry/recovery and reconciliation tests |
 | Truth checking | Row-based SQLite snapshot digest before/after | `snapshot_database`; tests |
 | Independent final-state verification | `verify_final_state` / `StateVerification` checks expected state, false success, side effects, incomplete/partial work, refunds | AC-05 tests |
 | Witness detection | `check_agent` witnesses for double charge, false success, refund false success, infrastructure, missing evidence, permission denial | `check_agent`; tests |
-| Verdict integrity | `evaluate_verdict`, `evidence_complete`, `classify_runtime_error`, `observe_evidence`, `evaluate_completion`; calibrated abstention on missing evidence/infra/permission | AC-08 tests |
+| Verdict integrity | `evaluate_verdict`, `evidence_complete`, `classify_runtime_error`, `observe_evidence`, `evaluate_completion`; calibrated abstention on missing evidence/infra/permission; explicit human-review routing with falsification/evidence precedence | AC-08 and human-review tests |
 | Execution traces | Ordered, sanitized, timed, run/correlation IDs, bounded entries/bytes, truncation metadata | `ProxyState`, `sanitize_payload`, `build_execution_trace`; tests |
 | Resource limits | Soft wall-clock, CPU, traced-memory budgets via `ExecutionLimits` / env overrides; infra abstention on limit | `_RunBudget`, `ExecutionLimitExceeded`; AC-10 tests |
 | K trials / consistency | `run_k_trials` (default K=3), `trial_consistency`, `compare_agent_versions` | tests |
 | Shared runner protocol | `AgentChaosModule` implements `WitnessModule`; bundles via `run_bundle` | smoke test, deployment contract tests |
 | Dashboard workflow | Root `app.py`: adapter, permitted tools, scenarios, run, traces, recovery, state checks, masked export | `app.py`, `demo/prototype.py`, dashboard tests |
 | PII-safe display / signed bundles | Masked display/export; fail-closed masking; Ed25519 bundle verification | `demo/prototype.py`, `kernel/signer.py`, tests |
-| Datasets | 30 baseline tasks; 12 expanded scenarios | `datasets/agent_30.json`, `datasets/agent_chaos_scenarios.json`; dataset tests |
+| Datasets | 30 baseline tasks; 13 expanded scenarios including explicit human-review and rollback coverage | `datasets/agent_30.json`, `datasets/agent_chaos_scenarios.json`; dataset tests |
 | Module docs / smoke test | Adapter, scenario, security, offline, deployment docs; offline smoke script | `docs/AGENT_CHAOS.md`, `scripts/agent_chaos_smoke_test.py` |
 
 **Overall module completion condition:** implementation, security boundaries,
@@ -337,9 +352,16 @@ compatibility are present and locally verified. Host deployment behavior
 | No calibrated abstention / failure-origin separation | `classify_runtime_error`, `evaluate_verdict`, `evidence_complete`, `failure_origin` |
 | No independent state verification | `verify_final_state` / `StateVerification` |
 | No K-trial harness or adapter comparison | `run_k_trials`, `trial_consistency`, `compare_agent_versions` |
-| No rollback-labelled scenarios | Refund tools + `AGENT-RB-01`/`AGENT-RB-02` |
+| No rollback-labelled scenarios | Refund tools + `AGENT-RB-01`/`AGENT-RB-02`; seeded successful/failed refund lifecycle coverage |
 | No dashboard workflow | Root `app.py` Agent Chaos page + `demo/prototype.py` |
 | No module docs or smoke test | `docs/AGENT_CHAOS.md`; `scripts/agent_chaos_smoke_test.py` |
+| Inconclusive `get_charges` could permit a duplicate retry | Canonical `_agent_output` reconciliation is fail-closed with canonical regression tests |
+| Replay omitted adapter, permissions, and limits | Replay records preserve context; custom adapters require matching explicit adapter |
+| Seed was unused metadata | Seeded rate-limit responses vary deterministically and remain reproducible |
+| No Agent Chaos human-review routing | Explicit `requires_human_review` task flag routes complete, witness-free evidence to `HUMAN_REVIEW_REQUIRED`; `AGENT-HR-01` covers it |
+| Snapshot digest mismatch untested | `agent_evidence_mismatch` / `snapshot_digest_mismatch` covered by regression test |
+| Fault-spec validation gaps (`NaN`, invalid occurrence/tool) | Finite/type validation and plan-order precedence tests added |
+| Malformed trial configuration could silently run; K-trial comparison dropped context | Fault-scenario parsing fails closed; `compare_agent_versions` forwards `permitted_tools` and `limits`; edge tests added |
 
 ### Residual debt / known limitations
 
@@ -349,8 +371,12 @@ compatibility are present and locally verified. Host deployment behavior
 - **General rollback/compensation:** only the simulated `refund` tool and
   refund-labelled scenarios exist; there is no distributed saga or general
   compensation engine.
-- **Approval workflow:** no general human-approval decision flow; permission
-  grants are an operator allow-list.
+- **Approval workflow:** no general human-approval/decision flow; permission
+  grants are an operator allow-list, and `requires_human_review` is task-level
+  verdict routing rather than an interactive approval workflow.
+- **Seeded response variation scope:** seeded variation currently changes
+  rate-limit `Retry-After`/message variants; fault types and schedules remain
+  deterministic by tool/occurrence, and other fault response bodies are fixed.
 - **Live provider integration:** intentionally out of scope; adapters and proxy
   are deterministic and offline.
 - **External HTTP proxy deployment:** faults are simulated in-process; the
@@ -361,24 +387,6 @@ compatibility are present and locally verified. Host deployment behavior
 - **Deployment/runtime verification:** local tests and smoke pass, but target
   host CPU/RAM/concurrency/interruption/disk/network-policy behavior is not
   verified.
-- **Human-review routing:** verdict enum includes `HUMAN_REVIEW_REQUIRED`, but
-  no Agent Chaos path currently returns it; the `human_review` dataset task is
-  an infrastructure-abstention case. There is no general approval/decision
-  workflow.
-- **Seed is recorded metadata, not fault variation:** `ProxyState.rng` is seeded
-  but unused; fault selection is fixed by tool/occurrence, so seeds provide
-  reproducible metadata rather than seed-driven variation.
-- **Replay omits execution context:** `build_replay_record` preserves task,
-  fault plan/scenario, seed, and IDs, but not `permitted_tools`, adapter
-  selection/object, or `ExecutionLimits`. `replay_episode` therefore defaults to
-  the pilot adapter with all tools allowed, so permission-restricted or
-  custom-adapter episodes are not faithfully replayable from the record alone.
-- **Reconciliation fallback risk in pilot `blind_retry`:** for a 504 charge,
-  `_agent_output` only stops when `get_charges` succeeds with a matching order;
-  a non-200 or malformed reconciliation response still retries, which can
-  double-charge. The fail-closed reconciliation tests in
-  `tests/test_agent_proxy.py` target the legacy `modules/agent_proxy.py`, not
-  the canonical `modules/agent_chaos.py` path.
 - **Validation is a JSON-Schema subset:** unknown expected types are treated as
   matching, invalid `pattern` regexes are silently ignored, and responses have
   no declared output schema (mapping plus mutating `ok: true` only).
@@ -398,13 +406,9 @@ compatibility are present and locally verified. Host deployment behavior
 - **Trace sanitizer scope:** module trace sanitization is regex/key-based,
   whereas dashboard masking uses `kernel.signer` HMAC helpers; the two are not
   identical, though dashboard display/export remains fail-closed.
-- **Rollback scenario coverage is narrow:** `AGENT-RB-01`/`AGENT-RB-02` are
-  refund-labelled rate-limit cases without seeded pre-existing charges; they do
-  not exercise a complete successful rollback or failed-compensation flow.
-- **Docs drift in other audits:** `docs/FEATURE_IMPLEMENTATION_AUDIT.md` still
-  carries older checkout/test-count context in places; use this report,
-  `docs/AGENT_CHAOS.md`, and `docs/PROJECT_REQUIREMENTS_AUDIT.md` for current
-  state.
+- **Rollback scope:** the simulated `refund` tool and seeded successful/failed
+  refund lifecycle tests cover one compensation path; there is still no general
+  distributed saga or arbitrary compensation engine.
 - **Legacy/untouched lint debt:** `python -m ruff check .` still reports 28
   pre-existing issues confined to untouched `demo/app.py` and
   `scripts/gen_sample_bundles.py`; changed Agent Chaos files pass Ruff.
@@ -418,19 +422,22 @@ compatibility are present and locally verified. Host deployment behavior
 
 ### Current coverage
 
-- `tests/test_agent_chaos.py`: 168 test functions expanding to **201 collected
-  cases**; all pass locally. Coverage spans proxy faults, fault scheduling,
-  unknown tools/errors, database snapshots, witness detection, dataset episodes,
-  retry/recovery, independent state verification, trace
-  redaction/timing/bounds/replay, permission boundaries, schema validation,
-  response rejection, malformed proxy requests, offline mock registry,
-  adapters/factory/comparison, verdict integrity, resource limits, deployment
-  contracts, dashboard helpers, and smoke test.
+- `tests/test_agent_chaos.py`: **222 collected cases**; all pass locally.
+  Coverage spans proxy faults, fault scheduling/validation, unknown
+  tools/errors, database snapshots, witness detection (including snapshot
+  mismatch), dataset episodes and integrity, seeded rollback lifecycle,
+  retry/recovery and fail-closed reconciliation, independent state
+  verification, trace redaction/timing/bounds/replay (including adapter,
+  permission, and limit context), permission boundaries and edge branches,
+  schema validation, response rejection, malformed proxy requests and
+  configuration abstentions, offline mock registry, adapters/factory/
+  comparison forwarding, verdict integrity and human-review routing, resource
+  limits, deployment contracts, dashboard helpers, and smoke test.
 - `tests/test_agent_proxy.py` (~21 cases) exercises the legacy
   `modules/agent_proxy.py`; `tests/test_prototype_dashboard.py` adds 2
   dashboard-helper cases; relevant shared-contract tests live in
   `tests/test_kernel.py`.
-- Full suite: **587 passed, 5 skipped** (skips are platform-specific Windows
+- Full suite: **608 passed, 5 skipped** (skips are platform-specific Windows
   limitations unrelated to Agent Chaos).
 - Smoke: `python scripts/agent_chaos_smoke_test.py` passes offline and builds a
   signed-compatible bundle through `kernel.runner.run_bundle`.
@@ -439,20 +446,12 @@ compatibility are present and locally verified. Host deployment behavior
 
 | Gap | Why it remains | Risk / status |
 |---|---|---|
-| Fail-closed reconciliation in canonical pilot path | Tests for inconclusive `get_charges` target legacy `agent_proxy.py`; canonical `agent_chaos._agent_output` retries on non-200/malformed reconciliation | Potential double-charge path; needs canonical regression test and likely fix |
-| `agent_evidence_mismatch` / `snapshot_digest_mismatch` | `check_agent` can emit it but no test references the witness/payload | Forged/mismatched snapshot evidence unverified |
-| Replay of permission-restricted or custom-adapter episodes | Replay record omits permitted tools, adapter, limits | Dashboard exports replay records that do not reproduce restricted behavior |
-| Scenario `expected_state` comparisons | Tests verify final state only for `AGENT-CS-03`; other scenarios only shape-check `expected_state` | Declared expected rows for other scenarios not compared to actual DB |
-| Scenario dataset integrity/count checks | Only `len >= 10` and group subset asserted; no unique-ID/exact-count/required-key/verdict-domain checks | Some AC-03 fault kinds appear only in code tests, not expanded scenarios |
 | Dashboard `_render_agent_chaos` UI path | No Streamlit `AppTest`; tests cover helpers only | Missing-salt fail-closed, masked labels/exports, save-to-history, error rendering untested in UI |
-| PermissionRegistry edge branches | `revoke`, `permission()`, grant metadata, unknown-tool ordering, handler exceptions via `guarded_handler` lack direct tests | Partial branch coverage |
-| Validation/scheduling edge cases | `FaultSpec(occurrence=0)`, wildcard `tool="*"`, duplicate fault specs, non-finite `delay_s` (`NaN`/`inf`) untested; `NaN` passes `< 0` check | Boundary bugs possible |
-| Error-path abstentions | Non-mapping `tool_payload`, unknown `permitted_tools`, adapter returning non-mapping, malformed `fault_scenario` untested as abstention paths | Fail-closed behavior unverified for these inputs |
-| K-trial gaps | `k=0` untested; inconsistency tested only with hand-built outcomes; shared `db_path` reuse and forwarding permitted_tools/limits in `compare_agent_versions` untested | Harness edge cases |
 | Real resource-limit enforcement | CPU/memory checks monkeypatch clocks/probes; no pre-emption during long handler | Soft-budget limitation documented; host hard limits required |
 | Platform-skipped shared tests | Symlink-escape tests (`test_kernel.py`) and POSIX permission-bit tests (`test_code_witness.py`) skip on Windows | Security paths unverified on this platform |
-| General approval decision flow | Not implemented (out of current scope) | No tests exist; documented limitation |
-| General rollback/compensation failure paths | Only narrow refund scenarios exist | Broader saga/compensation behavior untested |
+| General approval decision flow | Task-level `requires_human_review` routing exists, but no interactive approval/decision workflow | No general approval tests exist; documented limitation |
+| General rollback/compensation engine | Seeded simulated refund success/failure paths are covered; no distributed saga or arbitrary compensation engine | Broader compensation behavior untested/not implemented |
+| Shared `db_path` reuse in K-trials | Tests cover K seeds, `k < 1`, consistency, and context forwarding; sharing one explicit database across trials remains a caller concern | Documented harness boundary |
 | Generalized multi-step transaction state | No transaction fixture/schema | `verify_final_state` is charge/expected-state oriented |
 | Live provider adapter integration | Deliberately offline | No network-provider tests by design |
 | Host deployment concurrency, kill/cleanup, disk pressure | Requires deployment environment | Local pytest/smoke cannot prove deployment readiness |
@@ -460,8 +459,9 @@ compatibility are present and locally verified. Host deployment behavior
 | Branch integration/remote handoff | Commits local-only | Remote CI and integration review pending |
 
 No remaining test gaps exist for the completed AC-02 through AC-10 acceptance
-criteria within Agent Chaos ownership; the gaps above are intentional scope
-boundaries or require deployment/integration environments.
+criteria and the finalization reliability work within Agent Chaos ownership; the
+gaps above are intentional scope boundaries or require deployment/integration
+environments.
 
 ---
 
@@ -469,12 +469,13 @@ boundaries or require deployment/integration environments.
 
 | Command | Result |
 |---|---|
-| `python -m pytest tests/test_agent_chaos.py -q` | 201 passed |
-| `python -m pytest -q` | 587 passed, 5 skipped |
-| `python scripts/agent_chaos_smoke_test.py` | SMOKE TEST PASSED |
+| `python -m pytest tests/test_agent_chaos.py -q` | 222 passed, 2 warnings |
+| `python -m pytest -q` | 608 passed, 5 skipped, 2 warnings |
+| `python scripts/agent_chaos_smoke_test.py` | SMOKE TEST PASSED (3 trials, bundle built) |
 | `python -m ruff check modules/agent_chaos.py tests/test_agent_chaos.py` | All checks passed |
 | `python -m ruff check .` | 28 pre-existing issues in untouched `demo/app.py` and `scripts/gen_sample_bundles.py` |
 
-**Branch:** `feature/agent-chaos-upgrades` at `4e7d244`; 7 commits ahead of
-`origin/feature/agent-chaos-upgrades`, local-only. No locked or teammate-owned
-files were modified.
+**Branch:** `feature/agent-chaos-upgrades` at audited code commit `0e8666a`;
+14 commits ahead of `origin/feature/agent-chaos-upgrades` before the
+documentation commit, local-only. No locked or teammate-owned files were
+modified.
