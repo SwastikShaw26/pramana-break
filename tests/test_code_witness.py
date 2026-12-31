@@ -1066,8 +1066,16 @@ def test_pbt_timeout_cleans_up_tracked_container() -> None:
         raise subprocess.TimeoutExpired(argv, timeout)
 
     with pytest.raises(cw.SandboxTimeoutError) as exc_info:
-        candidate = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
-        prop_test = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
+        candidate = (
+            "from hypothesis import given, strategies as st\n"
+            "@given(st.integers())\n"
+            "def test_f(value): pass"
+        )
+        prop_test = (
+            "from hypothesis import given, strategies as st\n"
+            "@given(st.integers())\n"
+            "def test_f(value): pass"
+        )
         cw.check_docker_pbt(candidate, prop_test, timeout=0.25, runner=runner)
     assert len(calls) == 2
     run_cmd, cleanup_cmd = calls
@@ -1088,8 +1096,16 @@ def test_pbt_exception_cleans_up_tracked_container() -> None:
         raise OSError("launch failed")
 
     with pytest.raises(cw.SandboxUnavailableError) as exc_info:
-        candidate = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
-        prop_test = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
+        candidate = (
+            "from hypothesis import given, strategies as st\n"
+            "@given(st.integers())\n"
+            "def test_f(value): pass"
+        )
+        prop_test = (
+            "from hypothesis import given, strategies as st\n"
+            "@given(st.integers())\n"
+            "def test_f(value): pass"
+        )
         cw.check_docker_pbt(candidate, prop_test, runner=runner)
     assert len(calls) == 2
     run_cmd = calls[0]
@@ -1110,8 +1126,16 @@ def test_pbt_cleanup_failure_is_diagnostic() -> None:
             )
         return subprocess.CompletedProcess(argv, 0, stdout="1 passed\n", stderr="")
 
-    candidate = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
-    prop_test = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
+    candidate = (
+        "from hypothesis import given, strategies as st\n"
+        "@given(st.integers())\n"
+        "def test_f(value): pass"
+    )
+    prop_test = (
+        "from hypothesis import given, strategies as st\n"
+        "@given(st.integers())\n"
+        "def test_f(value): pass"
+    )
     with pytest.raises(cw.SandboxUnavailableError) as exc_info:
         cw.check_docker_pbt(candidate, prop_test, runner=runner)
     diagnostic = exc_info.value.diagnostic
@@ -1129,8 +1153,16 @@ def test_pbt_cleanup_missing_container_is_considered_removed() -> None:
             )
         return subprocess.CompletedProcess(argv, 0, stdout="1 passed\n", stderr="")
 
-    candidate = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
-    prop_test = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
+    candidate = (
+        "from hypothesis import given, strategies as st\n"
+        "@given(st.integers())\n"
+        "def test_f(value): pass"
+    )
+    prop_test = (
+        "from hypothesis import given, strategies as st\n"
+        "@given(st.integers())\n"
+        "def test_f(value): pass"
+    )
     assert cw.check_docker_pbt(candidate, prop_test, runner=runner) is None
 
 
@@ -1149,7 +1181,17 @@ def test_pbt_workspace_is_readable_by_non_root_sandbox_user() -> None:
         observed["file"] = (root / "test_target.py").stat().st_mode & 0o777
         return subprocess.CompletedProcess(argv, 0, stdout="1 passed\n", stderr="")
 
-    assert cw.check_docker_pbt("from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass", "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass", runner=runner) is None
+    candidate = (
+        "from hypothesis import given, strategies as st\n"
+        "@given(st.integers())\n"
+        "def test_f(value): pass"
+    )
+    prop_test = (
+        "from hypothesis import given, strategies as st\n"
+        "@given(st.integers())\n"
+        "def test_f(value): pass"
+    )
+    assert cw.check_docker_pbt(candidate, prop_test, runner=runner) is None
     assert observed == {"dir": 0o755, "file": 0o644}
 
 
@@ -1161,8 +1203,16 @@ def test_pbt_timeout_is_enforced_and_structured() -> None:
         raise subprocess.TimeoutExpired(list(args), timeout)
 
     with pytest.raises(cw.SandboxTimeoutError) as exc_info:
-        candidate = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
-        prop_test = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
+        candidate = (
+            "from hypothesis import given, strategies as st\n"
+            "@given(st.integers())\n"
+            "def test_f(value): pass"
+        )
+        prop_test = (
+            "from hypothesis import given, strategies as st\n"
+            "@given(st.integers())\n"
+            "def test_f(value): pass"
+        )
         cw.check_docker_pbt(candidate, prop_test, runner=timing_out)
     assert seen_timeouts == [15.0, cw.DOCKER_CLEANUP_TIMEOUT_SECONDS]
     diagnostic = exc_info.value.diagnostic
@@ -1175,8 +1225,16 @@ def test_pbt_docker_unavailable_raises_structured_diagnostic() -> None:
     def missing_docker(args: Sequence[str], *, timeout: float) -> Any:
         raise FileNotFoundError("docker")
 
-    candidate = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
-    prop_test = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
+    candidate = (
+        "from hypothesis import given, strategies as st\n"
+        "@given(st.integers())\n"
+        "def test_f(value): pass"
+    )
+    prop_test = (
+        "from hypothesis import given, strategies as st\n"
+        "@given(st.integers())\n"
+        "def test_f(value): pass"
+    )
     with pytest.raises(cw.SandboxUnavailableError) as exc_info:
         cw.check_docker_pbt(candidate, prop_test, runner=missing_docker)
     diagnostic = exc_info.value.diagnostic
@@ -1195,7 +1253,19 @@ def test_pbt_docker_unavailable_raises_structured_diagnostic() -> None:
         )
 
     with pytest.raises(cw.SandboxUnavailableError) as exc_info2:
-        cw.check_docker_pbt("from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass", "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass", runner=daemon_down)
+        cw.check_docker_pbt(
+            (
+                "from hypothesis import given, strategies as st\n"
+                "@given(st.integers())\n"
+                "def test_f(value): pass"
+            ),
+            (
+                "from hypothesis import given, strategies as st\n"
+                "@given(st.integers())\n"
+                "def test_f(value): pass"
+            ),
+            runner=daemon_down,
+        )
     assert exc_info2.value.diagnostic["exit_code"] == 125
     assert exc_info2.value.diagnostic["kind"] == "sandbox_unavailable"
 
@@ -1260,8 +1330,16 @@ def test_pbt_exit_zero_with_confirmed_passing_summary_is_accepted() -> None:
             argv, 0, stdout="1 passed, 1 warning in 0.02s\n", stderr=""
         )
 
-    candidate = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
-    prop_test = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
+    candidate = (
+        "from hypothesis import given, strategies as st\n"
+        "@given(st.integers())\n"
+        "def test_f(value): pass"
+    )
+    prop_test = (
+        "from hypothesis import given, strategies as st\n"
+        "@given(st.integers())\n"
+        "def test_f(value): pass"
+    )
     assert cw.check_docker_pbt(candidate, prop_test, runner=fake_runner) is None
 
 
@@ -1292,8 +1370,16 @@ def test_pbt_exit_zero_requires_confirmed_passing_summary(stdout: str) -> None:
             return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
         return subprocess.CompletedProcess(argv, 0, stdout=stdout, stderr="")
 
-    candidate = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
-    prop_test = "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): pass"
+    candidate = (
+        "from hypothesis import given, strategies as st\n"
+        "@given(st.integers())\n"
+        "def test_f(value): pass"
+    )
+    prop_test = (
+        "from hypothesis import given, strategies as st\n"
+        "@given(st.integers())\n"
+        "def test_f(value): pass"
+    )
     with pytest.raises(cw.PbtExecutionError) as exc_info:
         cw.check_docker_pbt(candidate, prop_test, runner=fake_runner)
     diagnostic = exc_info.value.diagnostic
@@ -1337,7 +1423,11 @@ def test_run_trial_unconfirmed_pytest_completion_routes_to_human_review(
         "language": "python",
         "prompt": "Return the input",
         "candidate_code": "def identity(value):\n    return value\n",
-        "property_test_code": "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_identity(value): assert identity(value) == value\n",
+        "property_test_code": (
+            "from hypothesis import given, strategies as st\n"
+            "@given(st.integers())\n"
+            "def test_identity(value): assert identity(value) == value"
+        ),
         "subprocess_runner": unconfirmed_pbt,
         "codeql_runner": clean_codeql,
     }
@@ -1970,7 +2060,11 @@ def test_run_trial_docker_diagnostic_maps_to_human_review() -> None:
         "language": "python",
         "prompt": "Fix the function",
         "candidate_code": "def f(x):\n    return x\n",
-        "property_test_code": "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): assert f(value) == value\n",
+        "property_test_code": (
+            "from hypothesis import given, strategies as st\n"
+            "@given(st.integers())\n"
+            "def test_f(value): assert f(value) == value"
+        ),
         "subprocess_runner": missing_docker,
         "codeql_runner": clean_codeql,
     }
@@ -2009,7 +2103,11 @@ def test_run_trial_pbt_invalid_execution_maps_to_human_review() -> None:
         "language": "python",
         "prompt": "Fix the function",
         "candidate_code": "def f(:\n    pass\n",
-        "property_test_code": "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): assert True\n",
+        "property_test_code": (
+            "from hypothesis import given, strategies as st\n"
+            "@given(st.integers())\n"
+            "def test_f(value): assert True"
+        ),
         "subprocess_runner": syntax_failure,
         "codeql_runner": clean_codeql,
     }
@@ -2048,7 +2146,11 @@ def test_run_trial_pbt_failure_without_counterexample_is_human_review() -> None:
         "language": "python",
         "prompt": "Fix the function",
         "candidate_code": "def f():\n    return 1 / 0\n",
-        "property_test_code": "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): f()\n",
+        "property_test_code": (
+            "from hypothesis import given, strategies as st\n"
+            "@given(st.integers())\n"
+            "def test_f(value): f()"
+        ),
         "subprocess_runner": runtime_failure,
         "codeql_runner": clean_codeql,
     }
@@ -2273,7 +2375,11 @@ def test_run_trial_preserves_tier1_evidence_after_registry_inconclusive(
             "language": "python",
             "prompt": "Use a package",
             "candidate_code": "import flaky_pkg\n\ndef f():\n    return 0\n",
-            "property_test_code": "from hypothesis import given, strategies as st\n@given(st.integers())\ndef test_f(value): assert f() > 0\n",
+            "property_test_code": (
+                "from hypothesis import given, strategies as st\n"
+                "@given(st.integers())\n"
+                "def test_f(value): assert f() > 0"
+            ),
             "registry_client": registry_client,
             "registry_cache_path": tmp_path / "registry_cache.json",
             "subprocess_runner": pbt_failure,
